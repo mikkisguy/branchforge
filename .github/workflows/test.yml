@@ -36,6 +36,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Install Git for export tests
+        run: apk add --no-cache git
+
       - name: Install pnpm
         run: corepack enable pnpm
 
