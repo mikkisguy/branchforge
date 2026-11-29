@@ -57,6 +57,12 @@ describe("formatGitLabSyncError", () => {
     expect(formatGitLabSyncError(message, "export")).toBe(message);
   });
 
+  it("preserves safe push-rule guidance", () => {
+    const message =
+      "GitLab rejected the push in a pre-receive hook. Check the target branch permissions and repository push rules.";
+    expect(formatGitLabSyncError(message, "export")).toBe(message);
+  });
+
   it("preserves instructions for continuing export recovery", () => {
     const message =
       "GitLab push verification is still in progress. Select Recover previous export again to continue.";

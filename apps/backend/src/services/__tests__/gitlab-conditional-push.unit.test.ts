@@ -186,6 +186,16 @@ describe("declarationFingerprint", () => {
       )
     ).toBe(fingerprint);
     expect(
+      declarationFingerprint(
+        source.replace("    True", "\n    # note\n    True"),
+        keys
+      )
+    ).toBe(fingerprint);
+    const quoted = 'default has_key = """first\n# literal\nlast"""';
+    expect(declarationFingerprint(quoted, keys)).not.toBe(
+      declarationFingerprint(quoted.replace("# literal", ""), keys)
+    );
+    expect(
       declarationFingerprint(source.replace("True", "False"), keys)
     ).not.toBe(fingerprint);
     expect(

@@ -1298,6 +1298,20 @@ describe("exact GitLab export review", () => {
     expect((await snapshot()).attempts).toEqual([]);
   });
 
+  it("returns safe push-rule guidance after a confirmed guard cancellation", async () => {
+    const review = await reviewGitlabExport(projectId, userId, "main");
+    const message =
+      "GitLab rejected the push in a pre-receive hook. Check the target branch permissions and repository push rules.";
+    mockCommit().mockRejectedValueOnce(
+      new conditionalPush.GitLabPushRejectedError(message)
+    );
+    await expect(
+      exportToGitlab(projectId, userId, "main", undefined, review.reviewToken)
+    ).resolves.toMatchObject({ status: "FAILED", errorMessage: message });
+    expect(conditionalPush.releasePublicationGuard).toHaveBeenCalledOnce();
+    expect((await snapshot()).attempts).toEqual([]);
+  });
+
   it("retains a rejected push attempt when guard cancellation cannot be proved", async () => {
     const review = await reviewGitlabExport(projectId, userId, "main");
     const publish = mockCommit().mockRejectedValueOnce(
@@ -1322,6 +1336,44 @@ describe("exact GitLab export review", () => {
     await expect(reviewGitlabExport(projectId, userId, "main")).rejects.toThrow(
       /Recover the previous/
     );
+  });
+
+  it("does not restore a verification checkpoint from before a rebase", async () => {
+    const review = await reviewGitlabExport(projectId, userId, "main");
+    mockCommit().mockRejectedValueOnce(new Error("Timeout"));
+    await exportToGitlab(
+      projectId,
+      userId,
+      "main",
+      undefined,
+      review.reviewToken
+    );
+    const [attempt] = (await snapshot()).attempts;
+    const chain = Array.from({ length: 42 }, (_, index) =>
+      (index + 1).toString(16).padStart(40, "0")
+    );
+    head = chain[0];
+    const newBase = chain[10];
+    let rebased = false;
+    vi.spyOn(repository, "getExportCommit").mockImplementation(
+      async (_projectId, _userId, _repository, id) => {
+        if (!rebased) {
+          await exportAttempts.rebaseRejectedExportAttempt(attempt, newBase);
+          rebased = true;
+        }
+        return {
+          id,
+          message: "",
+          parent_ids: [chain[chain.indexOf(id) + 1] ?? base],
+        };
+      }
+    );
+    await expect(
+      exportAttempts.verifyExportAttempt(attempt, userId)
+    ).rejects.toThrow(/verification is still in progress/);
+    expect((await snapshot()).attempts).toMatchObject([
+      { baseRevision: newBase, verification: null },
+    ]);
   });
 
   it("retains an accepted receipt when the numeric project does not confirm the result", async () => {

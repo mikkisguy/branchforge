@@ -1,5 +1,6 @@
 /** Known safe public messages that may be rendered verbatim. */
 const SAFE_EXPORT_MESSAGES: readonly string[] = [
+  "GitLab rejected the push in a pre-receive hook. Check the target branch permissions and repository push rules.",
   "An operator confirmed the GitLab push did not apply. Retry the export.",
   "GitLab push verification is still in progress. Select Recover previous export again to continue.",
   "BranchForge could not verify the previous GitLab push. Check the target branch and retry the same push, or contact your administrator.",

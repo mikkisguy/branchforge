@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { resolvePublicHost } from "../../lib/ip-validation.js";
 import { RepositoryNotLinkedError } from "../../middleware/error-handler.middleware.js";
 import { fetchWithTimeout } from "./gitlab-api.client.js";
+import { GITLAB_EXPORT_HOOK_REJECTED } from "./gitlab-error.helpers.js";
 import { getDecryptedToken } from "./gitlab-integration.service.js";
 import {
   assertGitlabRepositoryIdentity,
@@ -485,6 +486,9 @@ export async function publishConditionalGitlabCommit(
         throw new GitLabRefChangedError(
           "GitLab target branch changed before publication"
         );
+      }
+      if (status[2] === "[remote rejected] (pre-receive hook declined)") {
+        throw new GitLabPushRejectedError(GITLAB_EXPORT_HOOK_REJECTED);
       }
       if (/^\[(?:remote )?rejected\]/.test(status[2] ?? "")) {
         throw new GitLabPushRejectedError(

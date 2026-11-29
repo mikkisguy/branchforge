@@ -55,8 +55,12 @@ export class GitLabEmptyImportError extends Error {
   }
 }
 
+export const GITLAB_EXPORT_HOOK_REJECTED =
+  "GitLab rejected the push in a pre-receive hook. Check the target branch permissions and repository push rules.";
+
 // Safe exact messages that may be persisted or returned to clients.
 const SAFE_EXPORT_MESSAGES: readonly string[] = [
+  GITLAB_EXPORT_HOOK_REJECTED,
   GITLAB_EXPORT_REVIEW_STALE,
   GITLAB_EXPORT_BRANCH_UNCERTAIN,
   GITLAB_EXPORT_BRANCH_COMMIT_REJECTED,

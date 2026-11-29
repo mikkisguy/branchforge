@@ -21,6 +21,7 @@ export function declarationFingerprint(
     let quote = "";
     for (let end = start; end < lines.length; end += 1) {
       const line = lines[end];
+      const continuedString = quote !== "";
       let comment = line.length;
       for (let i = 0; i < line.length; i += 1) {
         const character = line[i];
@@ -42,7 +43,8 @@ export function declarationFingerprint(
         else if (")]}".includes(character)) depth -= 1;
       }
       const code = line.slice(0, comment);
-      statement.push(quote ? code : code.trimEnd());
+      if (continuedString || quote || code.trim())
+        statement.push(quote ? code : code.trimEnd());
       if (!quote && depth <= 0 && !code.trimEnd().endsWith("\\")) break;
     }
     declarations.push([key, statement.join("\n").trimStart()]);

@@ -437,13 +437,14 @@ export async function verifyExportAttempt(
 
   if (revision !== attempt.baseRevision) {
     const progress = { head, next: revision, receipt: attempt.commitId, match };
-    // Progress belongs to one immutable chain and receipt.
+    // Progress belongs to one immutable chain, base, and receipt.
     await getDb()
       .update(gitlabExportAttempts)
       .set({ verification: progress })
       .where(
         and(
           attemptKey(attempt),
+          eq(gitlabExportAttempts.baseRevision, attempt.baseRevision),
           attempt.commitId
             ? eq(gitlabExportAttempts.commitId, attempt.commitId)
             : isNull(gitlabExportAttempts.commitId),
