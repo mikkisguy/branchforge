@@ -85,6 +85,22 @@ import {
   findGeneratedCommitConflict,
 } from "./gitlab-generated-export.js";
 import {
+  GitLabPushNotSentError,
+  GitLabPushRejectedError,
+  GitLabRefChangedError,
+  publishConditionalGitlabCommit,
+  releasePublicationGuard,
+} from "./gitlab-conditional-push.js";
+import {
+  createPublicationGuard,
+  GitLabGuardRejectedError,
+} from "./gitlab-publication-guard.js";
+import {
+  declarationFingerprint,
+  matchesRemoteDeclarations,
+  readRemoteDeclarations,
+} from "./gitlab-export-dependencies.js";
+import {
   advanceCapturedLabelBaselines,
   assertNoPendingExportAttempt,
   captureExportPreimages,
@@ -95,6 +111,7 @@ import {
   getPendingExportAttempt,
   guardExportActions,
   prepareExportAttempt,
+  rebaseRejectedExportAttempt,
   recordExportAttemptReceipt,
   verifyExportAttempt,
   validateNoopExportBaselines,
@@ -649,8 +666,18 @@ async function readExportPlanSnapshot(projectId: string, branch?: string) {
         }
       }
 
-      const renderFile = (file: ProjectFileRow) =>
-        buildPushedContent(file, labelsByFile.get(file.id) ?? [], excludedTags);
+      const renderedContents = new Map<string, string>();
+      const renderFile = (file: ProjectFileRow) => {
+        const cached = renderedContents.get(file.id);
+        if (cached !== undefined) return cached;
+        const content = buildPushedContent(
+          file,
+          labelsByFile.get(file.id) ?? [],
+          excludedTags
+        );
+        renderedContents.set(file.id, content);
+        return content;
+      };
 
       // Dispatch and store the same rendered bytes for every action.
       const plan = buildPlannedActions(files, ops, excludedTags, renderFile);
@@ -740,7 +767,10 @@ async function readExportPlanSnapshot(projectId: string, branch?: string) {
         excludedTags,
         files,
         previousPrefix,
-        activeFiles,
+        activeFiles: activeFiles.map((file) => ({
+          filePath: file.filePath,
+          content: renderFile(file),
+        })),
         plan,
         labelBaselines,
       };
@@ -862,6 +892,41 @@ async function planGitlabExport(
     ].flatMap((path) => (path ? [path.toLowerCase()] : []))
   );
 
+  const declarationKeys = new Set([
+    ...generated.projectVariables.map(({ key }) => key),
+    ...generated.projectStats.map(({ key }) => key),
+    ...generated.projectCharacters.flatMap(({ renpyTag }) =>
+      excludedTags.has(renpyTag) &&
+      DEFAULT_EXCLUDED_RENPY_TAGS.some((tag) => tag === renpyTag)
+        ? []
+        : [renpyTag]
+    ),
+  ]);
+  const writtenPaths = new Set(plan.actions.map(({ filePath }) => filePath));
+  const unwrittenSources = declarationKeys.size
+    ? activeFiles
+        .filter(({ filePath }) => !writtenPaths.has(filePath))
+        .sort((a, b) => a.filePath.localeCompare(b.filePath))
+    : [];
+  const declarations = {
+    keys: [...declarationKeys].sort(),
+    files: await readRemoteDeclarations(
+      projectId,
+      userId,
+      repository,
+      base.revision,
+      unwrittenSources.map(({ filePath }) => filePath),
+      [...declarationKeys]
+    ),
+  };
+  for (const [index, file] of unwrittenSources.entries()) {
+    if (
+      declarationFingerprint(file.content, declarationKeys) !==
+      declarations.files[index].hash
+    )
+      throw createPreflightRemoteChangedError(file.filePath);
+  }
+
   // Generated files share the single atomic commit.
   const generatedActions = await buildGeneratedActions(
     projectId,
@@ -941,6 +1006,7 @@ async function planGitlabExport(
         newBranchBase: base.branchExisted ? null : base,
         actions,
         before,
+        declarations,
         generatedInputs,
         localFingerprint,
         maintenance,
@@ -956,6 +1022,7 @@ async function planGitlabExport(
     allActions: actions,
     capturedFiles,
     before,
+    declarations,
     labelBaselines,
     base,
     repository,
@@ -1012,8 +1079,8 @@ async function validateLocalExportPlan(
     throw staleReview();
 }
 
-/** A no-op has no commit guards, so observe its remote baselines again. */
-async function validateNoopRemotePlan(
+/** Observe the same read set at a new immutable head before retrying. */
+async function validateRemoteExportPlan(
   projectId: string,
   userId: string,
   planned: Awaited<ReturnType<typeof planGitlabExport>>
@@ -1041,6 +1108,13 @@ async function validateNoopRemotePlan(
     [...expected.keys()]
   );
   if (
+    !(await matchesRemoteDeclarations(
+      projectId,
+      userId,
+      planned.repository,
+      currentBase.revision,
+      planned.declarations
+    )) ||
     current.some((file) => {
       const previous = expected.get(file.path)!;
       return (
@@ -1050,6 +1124,7 @@ async function validateNoopRemotePlan(
     })
   )
     throw staleReview();
+  return currentBase.revision;
 }
 
 export async function reviewGitlabExport(
@@ -1074,7 +1149,7 @@ export async function reviewGitlabExport(
   };
 }
 
-/** Explicit recovery only: never plans or dispatches another remote write. */
+/** Explicit recovery can cancel the saved guard or verify its accepted commit. */
 export async function recoverGitlabExport(
   projectId: string,
   userId: string
@@ -1087,6 +1162,21 @@ export async function recoverGitlabExport(
   assertGitlabRepositoryIdentity(attempt, link);
   if (!attempt.dispatchedAt) {
     await discardExportAttempt(attempt);
+    return true;
+  }
+  if (
+    attempt.snapshot.guard &&
+    !attempt.commitId &&
+    (await releasePublicationGuard({
+      projectId,
+      userId,
+      repository: attempt,
+      guard: attempt.snapshot.guard,
+    }))
+  ) {
+    // The guard was still present and our leased deletion won the ref race.
+    // No atomic publication using it can land after this point.
+    await discardExportAttempt(attempt, true);
     return true;
   }
   const commitId = await verifyExportAttempt(attempt, userId);
@@ -1225,6 +1315,13 @@ export async function exportToGitlab(
     };
 
     if (allActions.length > 0) {
+      const guard =
+        reviewToken !== undefined
+          ? {
+              name: `branchforge-export-guard-${randomUUID()}`,
+              revision: base.revision,
+            }
+          : undefined;
       const attempt = await prepareExportAttempt(
         {
           projectId,
@@ -1240,6 +1337,8 @@ BranchForge-Export-Attempt: ${randomUUID()}`,
             version: 1,
             actions: allActions,
             before,
+            declarations: planned.declarations,
+            ...(guard ? { guard } : {}),
             files: capturedFiles,
             ...labelBaselines,
           },
@@ -1251,27 +1350,105 @@ BranchForge-Export-Attempt: ${randomUUID()}`,
 
       let commitId: string | null;
       try {
-        commitId = await batchCommitFiles(
-          projectId,
-          userId,
-          targetBranch,
-          attempt.message,
-          attempt.snapshot.actions,
-          undefined,
-          {
+        if (guard) {
+          await createPublicationGuard(projectId, userId, repository, guard);
+          const request = {
+            projectId,
+            userId,
             repository,
-            baseRevision: base.revision,
+            branch: targetBranch,
             branchExisted: base.branchExisted,
-            verifyMovedReceipt: async (commitId) => {
-              await recordExportAttemptReceipt(attempt, commitId);
-              await verifyExportAttempt(
-                { ...attempt, commitId, dispatchedAt: new Date() },
-                userId
+            parent: base.revision,
+            actions: attempt.snapshot.actions,
+            message: attempt.message,
+            guard,
+          };
+          try {
+            commitId = await publishConditionalGitlabCommit(request);
+          } catch (error) {
+            if (
+              !(error instanceof GitLabRefChangedError) ||
+              !base.branchExisted
+            )
+              throw error;
+
+            let parent: string;
+            try {
+              parent = await validateRemoteExportPlan(
+                projectId,
+                userId,
+                planned
               );
-            },
+            } catch (cause) {
+              // The first push was rejected. Any failed recheck precedes a retry.
+              throw new GitLabPushNotSentError(
+                "Could not revalidate the reviewed export",
+                { cause }
+              );
+            }
+            if (parent === base.revision) throw error;
+            await rebaseRejectedExportAttempt(attempt, parent);
+            commitId = await publishConditionalGitlabCommit({
+              ...request,
+              parent,
+            });
           }
-        );
+        } else {
+          commitId = await batchCommitFiles(
+            projectId,
+            userId,
+            targetBranch,
+            attempt.message,
+            attempt.snapshot.actions,
+            undefined,
+            {
+              repository,
+              baseRevision: base.revision,
+              branchExisted: base.branchExisted,
+              verifyMovedReceipt: async (commitId) => {
+                await recordExportAttemptReceipt(attempt, commitId);
+                await verifyExportAttempt(
+                  { ...attempt, commitId, dispatchedAt: new Date() },
+                  userId
+                );
+              },
+            }
+          );
+        }
       } catch (error) {
+        if (
+          guard &&
+          (error instanceof GitLabRefChangedError ||
+            error instanceof GitLabPushRejectedError ||
+            error instanceof GitLabPushNotSentError ||
+            error instanceof GitLabGuardRejectedError)
+        ) {
+          if (!(error instanceof GitLabGuardRejectedError)) {
+            const released = await releasePublicationGuard({
+              projectId,
+              userId,
+              repository,
+              guard,
+            }).catch((cause: unknown) => {
+              throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN, { cause });
+            });
+            if (!released) {
+              throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN, {
+                cause: error,
+              });
+            }
+          }
+          await discardExportAttempt(attempt, true);
+          attemptRetained = false;
+          if (error instanceof GitLabRefChangedError) throw staleReview();
+          if (
+            (error instanceof GitLabPushNotSentError ||
+              error instanceof GitLabGuardRejectedError) &&
+            error.cause instanceof Error
+          )
+            throw error.cause;
+          throw error;
+        }
         if (error instanceof GitLabCommitNotSentError) {
           await discardExportAttempt(attempt, true);
           attemptRetained = false;
@@ -1329,13 +1506,31 @@ BranchForge-Export-Attempt: ${randomUUID()}`,
 
       if (!commitId) throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
       await recordExportAttemptReceipt(attempt, commitId);
+      if (guard) {
+        const tip = await getBranchCommitSha(
+          projectId,
+          userId,
+          targetBranch,
+          undefined,
+          repository
+        );
+        if (tip !== commitId) {
+          const current = await getPendingExportAttempt(projectId);
+          if (
+            !current ||
+            current.operationId !== attempt.operationId ||
+            (await verifyExportAttempt(current, userId)) !== commitId
+          )
+            throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
+        }
+      }
       await finalizeExportAttempt(attempt, commitId);
       return { ...operation, status: "COMPLETED", conflictCount: 0, commitId };
     }
 
     // Release the remote reads before taking admission locks. Local inputs
     // are checked again under the lock before saving the observed baselines.
-    await validateNoopRemotePlan(projectId, userId, planned);
+    await validateRemoteExportPlan(projectId, userId, planned);
     await db.transaction(async (tx) => {
       await lockProject(tx, projectId);
       await assertNoPendingExportAttempt(tx, projectId);

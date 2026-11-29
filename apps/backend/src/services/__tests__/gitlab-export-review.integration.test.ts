@@ -26,7 +26,9 @@ import {
   recoverGitlabExport,
 } from "../gitlab/gitlab-export.service.js";
 import * as repository from "../gitlab/gitlab-repository.service.js";
-import * as files from "../gitlab/gitlab-file.service.js";
+import type { BatchCommitAction } from "../gitlab/gitlab-file.service.js";
+import * as publicationGuard from "../gitlab/gitlab-publication-guard.js";
+import * as conditionalPush from "../gitlab/gitlab-conditional-push.js";
 import * as apiClient from "../gitlab/gitlab-api.client.js";
 import * as integration from "../gitlab/gitlab-integration.service.js";
 import * as preservation from "../character-source-preservation.service.js";
@@ -130,6 +132,10 @@ beforeEach(async () => {
   remote = new Map([["game/script.rpy", { content: original, revision }]]);
   head = base;
   branchExists = true;
+  vi.spyOn(publicationGuard, "createPublicationGuard").mockResolvedValue(
+    undefined
+  );
+  vi.spyOn(conditionalPush, "releasePublicationGuard").mockResolvedValue(true);
   vi.spyOn(repository, "getBranchCommitSha").mockImplementation(
     async (_project, _user, branch) => {
       if (branch === "new-branch" && !branchExists) {
@@ -157,10 +163,16 @@ afterEach(async () => {
 });
 
 function mockCommit() {
-  return vi.spyOn(files, "batchCommitFiles").mockResolvedValue(commit);
+  return vi
+    .spyOn(conditionalPush, "publishConditionalGitlabCommit")
+    .mockImplementation(async () => {
+      head = commit;
+      branchExists = true;
+      return commit;
+    });
 }
 
-function summaries(actions: ReadonlyArray<files.BatchCommitAction>) {
+function summaries(actions: ReadonlyArray<BatchCommitAction>) {
   return actions.map(({ action, filePath, previousPath }) => ({
     action,
     filePath,
@@ -605,11 +617,15 @@ describe("exact GitLab export review", () => {
 
   it("keeps the accepted receipt and reports recovery when the repository changes after dispatch", async () => {
     const review = await reviewGitlabExport(projectId, userId, "main");
-    vi.spyOn(files, "batchCommitFiles").mockImplementationOnce(async () => {
+    vi.spyOn(
+      conditionalPush,
+      "publishConditionalGitlabCommit"
+    ).mockImplementationOnce(async () => {
       await db
         .update(gitlabRepositories)
         .set({ gitlabProjectId: 43 })
         .where(eq(gitlabRepositories.projectId, projectId));
+      head = commit;
       return commit;
     });
 
@@ -633,7 +649,7 @@ describe("exact GitLab export review", () => {
   });
 
   it("keeps the moved receipt and reports a relink during verification", async () => {
-    const review = await reviewGitlabExport(projectId, userId, "main");
+    await reviewGitlabExport(projectId, userId, "main");
     vi.spyOn(integration, "getDecryptedToken").mockResolvedValue("test-token");
     vi.spyOn(apiClient, "fetchWithTimeout").mockImplementationOnce(async () => {
       await db
@@ -647,13 +663,7 @@ describe("exact GitLab export review", () => {
       );
     });
 
-    const result = await exportToGitlab(
-      projectId,
-      userId,
-      "main",
-      undefined,
-      review.reviewToken
-    );
+    const result = await exportToGitlab(projectId, userId, "main", undefined);
 
     expect(result).toMatchObject({
       status: "FAILED",
@@ -683,8 +693,10 @@ describe("exact GitLab export review", () => {
       review.reviewToken
     );
     expect(result.status, result.errorMessage ?? undefined).toBe("COMPLETED");
-    expect(summaries(commitSpy.mock.calls[0][4])).toEqual(review.actions);
-    expect(commitSpy.mock.calls[0][4][0]).toMatchObject({
+    expect(summaries(commitSpy.mock.calls[0][0].actions)).toEqual(
+      review.actions
+    );
+    expect(commitSpy.mock.calls[0][0].actions[0]).toMatchObject({
       lastCommitId: revision,
       content: edited,
     });
@@ -719,7 +731,9 @@ describe("exact GitLab export review", () => {
       review.reviewToken
     );
     expect(result.status, result.errorMessage ?? undefined).toBe("COMPLETED");
-    expect(summaries(commitSpy.mock.calls[0][4])).toEqual(review.actions);
+    expect(summaries(commitSpy.mock.calls[0][0].actions)).toEqual(
+      review.actions
+    );
   });
 
   it("releases database transactions before GitLab reads during review and no-op confirmation", async () => {
@@ -793,7 +807,9 @@ describe("exact GitLab export review", () => {
     );
 
     expect(result.status).toBe("COMPLETED");
-    expect(summaries(commitSpy.mock.calls[0][4])).toEqual(review.actions);
+    expect(summaries(commitSpy.mock.calls[0][0].actions)).toEqual(
+      review.actions
+    );
   });
 
   it("confirms a no-op with an unchanged SHA-256 generated file revision", async () => {
@@ -885,13 +901,7 @@ describe("exact GitLab export review", () => {
         }
       );
 
-      const result = await exportToGitlab(
-        projectId,
-        userId,
-        "main",
-        undefined,
-        review.reviewToken
-      );
+      const result = await exportToGitlab(projectId, userId, "main", undefined);
 
       expect(result.status).toBe(
         change === "unrelated file" ? "COMPLETED" : "FAILED"
@@ -922,7 +932,9 @@ describe("exact GitLab export review", () => {
       review.reviewToken
     );
     expect(result.status, result.errorMessage ?? undefined).toBe("COMPLETED");
-    expect(summaries(commitSpy.mock.calls[0][4])).toEqual(review.actions);
+    expect(summaries(commitSpy.mock.calls[0][0].actions)).toEqual(
+      review.actions
+    );
   });
 
   it("includes deletions in the exact committed batch", async () => {
@@ -941,7 +953,9 @@ describe("exact GitLab export review", () => {
       review.reviewToken
     );
     expect(result.status, result.errorMessage ?? undefined).toBe("COMPLETED");
-    expect(summaries(commitSpy.mock.calls[0][4])).toEqual(review.actions);
+    expect(summaries(commitSpy.mock.calls[0][0].actions)).toEqual(
+      review.actions
+    );
   });
 
   it("invalidates changed generated inputs even when the resulting generated bytes are identical", async () => {
@@ -973,7 +987,7 @@ describe("exact GitLab export review", () => {
       if (action === "move")
         await renameProjectFile(fileId, userId, "game/renamed.rpy");
       if (action === "delete") await deleteProjectFile(fileId, userId);
-      const review = await reviewGitlabExport(projectId, userId, "main");
+      await reviewGitlabExport(projectId, userId, "main");
       vi.spyOn(integration, "getDecryptedToken").mockResolvedValue(
         "test-token"
       );
@@ -996,13 +1010,7 @@ describe("exact GitLab export review", () => {
             { status: 400 }
           );
         });
-      const result = await exportToGitlab(
-        projectId,
-        userId,
-        "main",
-        undefined,
-        review.reviewToken
-      );
+      const result = await exportToGitlab(projectId, userId, "main", undefined);
       expect(result.status).toBe("FAILED");
       expect(request).toHaveBeenCalledOnce();
       expect(
@@ -1024,7 +1032,7 @@ describe("exact GitLab export review", () => {
     "handles %s new-branch creation at confirmation without an unsafe file commit",
     async (outcome) => {
       branchExists = false;
-      const review = await reviewGitlabExport(projectId, userId, "new-branch");
+      await reviewGitlabExport(projectId, userId, "new-branch");
       vi.spyOn(integration, "getDecryptedToken").mockResolvedValue(
         "test-token"
       );
@@ -1058,8 +1066,7 @@ describe("exact GitLab export review", () => {
         projectId,
         userId,
         "new-branch",
-        undefined,
-        review.reviewToken
+        undefined
       );
       expect(result.status).toBe(
         outcome === "created" ? "COMPLETED" : "FAILED"
@@ -1091,7 +1098,251 @@ describe("exact GitLab export review", () => {
       review.reviewToken
     );
     expect(result.status).toBe("COMPLETED");
-    expect(summaries(commitSpy.mock.calls[0][4])).toEqual(review.actions);
+    expect(summaries(commitSpy.mock.calls[0][0].actions)).toEqual(
+      review.actions
+    );
+  });
+
+  async function addUnchangedSource(path: string, content: string) {
+    await db.insert(projectFiles).values({
+      projectId,
+      source: "GITLAB",
+      filePath: path,
+      fileType: "SETTINGS",
+      content,
+      contentHash: calculateContentHash(content),
+      remoteContent: content,
+      remoteContentHash: calculateContentHash(content),
+      remoteFilePath: path,
+      remoteBranch: "main",
+      remoteRevision: revision,
+      lastPushedContentHash: calculateContentHash(content),
+    });
+    remote.set(path, { content, revision });
+  }
+
+  it.each(["removed", "changed", "added"])(
+    "rejects before publication when a relevant remote declaration was %s",
+    async (change) => {
+      const path = "game/screens.rpy";
+      const content =
+        change === "added" ? "# no declaration" : "default has_key = True";
+      await addUnchangedSource(path, content);
+      await db
+        .insert(variables)
+        .values({ projectId, key: "has_key", authoredDefault: true });
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      remote.set(path, {
+        content: change === "removed" ? "# removed" : "default has_key = False",
+        revision: "d".repeat(40),
+      });
+      const publish = mockCommit();
+      await expect(
+        exportToGitlab(projectId, userId, "main", undefined, review.reviewToken)
+      ).rejects.toThrow(/Refresh the review/);
+      expect(publish).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(["source declaration", "generated declaration", "unrelated line"])(
+    "revalidates after a conditional push loses the ref race against an edit to %s",
+    async (change) => {
+      const sourcePath = "game/screens.rpy";
+      const source = "default source_key = True";
+      const generatedPath = "game/branchforge_variables.rpy";
+      const variable = { key: "has_key", authoredDefault: true };
+      const generated = generateVariablesFile([variable]);
+      await db
+        .insert(variables)
+        .values(
+          [variable, { key: "source_key", authoredDefault: true }].map(
+            (row) => ({ ...row, projectId })
+          )
+        );
+      await addUnchangedSource(sourcePath, source);
+      remote.set(generatedPath, { content: generated, revision });
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      expect(review.actions).toEqual([
+        { action: "update", filePath: "game/script.rpy" },
+      ]);
+      const next = "d".repeat(40);
+      const publish = mockCommit();
+      publish.mockImplementationOnce(async (request) => {
+        expect(request.parent).toBe(base);
+        head = next;
+        if (change === "generated declaration")
+          remote.set(generatedPath, {
+            content: generated.replace("True", "False"),
+            revision: next,
+          });
+        else
+          remote.set(sourcePath, {
+            content:
+              change === "source declaration"
+                ? "# removed"
+                : `${source}
+# unrelated edit`,
+            revision: next,
+          });
+        throw new conditionalPush.GitLabRefChangedError();
+      });
+
+      const confirm = exportToGitlab(
+        projectId,
+        userId,
+        "main",
+        undefined,
+        review.reviewToken
+      );
+      if (change === "unrelated line") {
+        publish.mockImplementationOnce(async (request) => {
+          expect(request.parent).toBe(next);
+          expect((await snapshot()).attempts[0]?.baseRevision).toBe(next);
+          head = commit;
+          return commit;
+        });
+        await expect(confirm).resolves.toMatchObject({
+          status: "COMPLETED",
+          commitId: commit,
+        });
+        expect(publish).toHaveBeenCalledTimes(2);
+      } else {
+        await expect(confirm).rejects.toThrow(/Refresh the review/);
+        expect(publish).toHaveBeenCalledOnce();
+      }
+      expect((await snapshot()).attempts).toEqual([]);
+    }
+  );
+
+  it("requires the proposed branch to remain absent at publication", async () => {
+    branchExists = false;
+    const review = await reviewGitlabExport(projectId, userId, "new-branch");
+    const publish = mockCommit().mockRejectedValueOnce(
+      new conditionalPush.GitLabRefChangedError()
+    );
+    await expect(
+      exportToGitlab(
+        projectId,
+        userId,
+        "new-branch",
+        undefined,
+        review.reviewToken
+      )
+    ).rejects.toThrow(/Refresh the review/);
+    expect(publish).toHaveBeenCalledOnce();
+    expect(publish.mock.calls[0][0]).toMatchObject({
+      parent: base,
+      branchExisted: false,
+    });
+    expect((await snapshot()).attempts).toEqual([]);
+  });
+
+  it.each([true, false])(
+    "does not publish when guard creation fails (definite rejection: %s)",
+    async (definite) => {
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      vi.mocked(publicationGuard.createPublicationGuard).mockRejectedValueOnce(
+        definite
+          ? new publicationGuard.GitLabGuardRejectedError()
+          : new Error("Timeout")
+      );
+      const publish = mockCommit();
+      const operation = await exportToGitlab(
+        projectId,
+        userId,
+        "main",
+        undefined,
+        review.reviewToken
+      );
+      expect(operation.status).toBe("FAILED");
+      expect(publish).not.toHaveBeenCalled();
+      expect(conditionalPush.releasePublicationGuard).not.toHaveBeenCalled();
+      expect((await snapshot()).attempts).toHaveLength(definite ? 0 : 1);
+    }
+  );
+
+  it("recovers an uncertain guarded push by cancelling the saved ref", async () => {
+    const review = await reviewGitlabExport(projectId, userId, "main");
+    const publish = mockCommit().mockRejectedValueOnce(new Error("Timeout"));
+    expect(
+      (
+        await exportToGitlab(
+          projectId,
+          userId,
+          "main",
+          undefined,
+          review.reviewToken
+        )
+      ).status
+    ).toBe("FAILED");
+    const [attempt] = (await snapshot()).attempts;
+    expect(attempt.snapshot.guard).toMatchObject({
+      name: expect.stringMatching(/^branchforge-export-guard-/),
+      revision: base,
+    });
+    expect(publicationGuard.createPublicationGuard).toHaveBeenCalledWith(
+      projectId,
+      userId,
+      expect.objectContaining({ gitlabProjectId: 42 }),
+      attempt.snapshot.guard
+    );
+    expect(publish.mock.calls[0][0].guard).toEqual(attempt.snapshot.guard);
+    expect(conditionalPush.releasePublicationGuard).not.toHaveBeenCalled();
+    vi.mocked(conditionalPush.releasePublicationGuard).mockResolvedValueOnce(
+      true
+    );
+    const verify = vi.spyOn(exportAttempts, "verifyExportAttempt");
+    await expect(recoverGitlabExport(projectId, userId)).resolves.toBe(true);
+    expect(verify).not.toHaveBeenCalled();
+    expect(publish).toHaveBeenCalledOnce();
+    expect((await snapshot()).attempts).toEqual([]);
+  });
+
+  it("retains a rejected push attempt when guard cancellation cannot be proved", async () => {
+    const review = await reviewGitlabExport(projectId, userId, "main");
+    const publish = mockCommit().mockRejectedValueOnce(
+      new conditionalPush.GitLabRefChangedError()
+    );
+    vi.mocked(conditionalPush.releasePublicationGuard).mockResolvedValue(false);
+    const before = await snapshot();
+
+    await expect(
+      exportToGitlab(projectId, userId, "main", undefined, review.reviewToken)
+    ).resolves.toMatchObject({
+      status: "FAILED",
+      errorMessage: expect.stringContaining("could not verify"),
+    });
+
+    const state = await snapshot();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(state.files).toEqual(before.files);
+    expect(state.attempts).toMatchObject([
+      { commitId: null, snapshot: { guard: publish.mock.calls[0][0].guard } },
+    ]);
+    await expect(reviewGitlabExport(projectId, userId, "main")).rejects.toThrow(
+      /Recover the previous/
+    );
+  });
+
+  it("retains an accepted receipt when the numeric project does not confirm the result", async () => {
+    const review = await reviewGitlabExport(projectId, userId, "main");
+    mockCommit().mockResolvedValueOnce(commit);
+    vi.spyOn(exportAttempts, "verifyExportAttempt").mockRejectedValueOnce(
+      new Error("Receipt absent")
+    );
+    const result = await exportToGitlab(
+      projectId,
+      userId,
+      "main",
+      undefined,
+      review.reviewToken
+    );
+    expect(result.status).toBe("FAILED");
+    const state = await snapshot();
+    expect(state.attempts).toMatchObject([
+      { commitId: commit, gitlabProjectId: 42 },
+    ]);
+    expect(state.files[0].remoteRevision).toBe(revision);
   });
 
   it("reports no changes without writes", async () => {
@@ -1163,12 +1414,14 @@ describe("exact GitLab export review", () => {
         )
       ).status
     ).toBe("COMPLETED");
-    expect(summaries(commitSpy.mock.calls[0][4])).toEqual(review.actions);
+    expect(summaries(commitSpy.mock.calls[0][0].actions)).toEqual(
+      review.actions
+    );
   });
 
   it("blocks review without reconciling a pending attempt, then explicitly recovers its receipt after reopening", async () => {
     const commitSpy = vi
-      .spyOn(files, "batchCommitFiles")
+      .spyOn(conditionalPush, "publishConditionalGitlabCommit")
       .mockRejectedValue(new Error("Timeout"));
     const review = await reviewGitlabExport(projectId, userId, "main");
     expect(

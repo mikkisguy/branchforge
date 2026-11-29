@@ -23,6 +23,7 @@ import {
   GITLAB_EXPORT_ATTEMPT_UNCERTAIN,
   GITLAB_EXPORT_HISTORY_IN_PROGRESS,
 } from "./gitlab-error.helpers.js";
+import { matchesRemoteDeclarations } from "./gitlab-export-dependencies.js";
 import {
   assertGitlabRepositoryIdentity,
   getBranchCommitSha,
@@ -200,6 +201,25 @@ export async function claimExportAttempt(attempt: Attempt): Promise<void> {
     .update(gitlabExportAttempts)
     .set({ dispatchedAt: new Date() })
     .where(and(attemptKey(attempt), isNull(gitlabExportAttempts.dispatchedAt)))
+    .returning({ operationId: gitlabExportAttempts.operationId });
+  if (!row) throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
+}
+
+/** Advance the recovery boundary only after a definite rejection of the old ref. */
+export async function rebaseRejectedExportAttempt(
+  attempt: Attempt,
+  baseRevision: string
+): Promise<void> {
+  const [row] = await getDb()
+    .update(gitlabExportAttempts)
+    .set({ baseRevision, verification: null })
+    .where(
+      and(
+        attemptKey(attempt),
+        isNotNull(gitlabExportAttempts.dispatchedAt),
+        isNull(gitlabExportAttempts.commitId)
+      )
+    )
     .returning({ operationId: gitlabExportAttempts.operationId });
   if (!row) throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
 }
@@ -435,6 +455,17 @@ export async function verifyExportAttempt(
     throw new Error(GITLAB_EXPORT_HISTORY_IN_PROGRESS);
   }
   if (!match) throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
+  if (
+    !(await matchesRemoteDeclarations(
+      attempt.projectId,
+      userId,
+      attempt,
+      match.parent,
+      attempt.snapshot.declarations
+    ))
+  ) {
+    throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
+  }
   if (
     !(await matchesRemote(
       attempt,
