@@ -89,6 +89,7 @@ async function main(args: string[]) {
               ? {
                   ...metadata,
                   marker: message?.split("\n").at(-1),
+                  guard: snapshot?.guard,
                   actions: snapshot?.actions.map(
                     ({ action, filePath, previousPath }) => ({
                       action,

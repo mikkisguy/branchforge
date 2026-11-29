@@ -44,6 +44,9 @@ LABEL org.label-schema.vcs-ref=$VCS_REF
 
 WORKDIR /app
 
+# Git publishes reviewed exports with an explicit ref lease.
+RUN apk add --no-cache git
+
 # Install pnpm
 RUN npm install -g pnpm
 

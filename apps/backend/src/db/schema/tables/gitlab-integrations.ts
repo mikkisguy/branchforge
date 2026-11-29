@@ -142,6 +142,11 @@ export interface GitlabExportAttemptSnapshot {
     lastCommitId?: string;
   }>;
   before: Array<{ path: string; hash: string | null; lastCommitId?: string }>;
+  guard?: { name: string; revision: string };
+  declarations?: {
+    keys: string[];
+    files: Array<{ path: string; hash: string }>;
+  };
   files: Array<{
     id: string;
     path: string;

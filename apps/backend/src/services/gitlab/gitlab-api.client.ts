@@ -129,6 +129,8 @@ export async function fetchWithTimeout(
         pinnedIp
       );
 
+      if (options.redirect === "manual") return response;
+
       // Only follow real redirects (300-399 excluding 304 Not Modified
       // and 305 Use Proxy). If there is no Location header, surface the
       // response to the caller as-is.
