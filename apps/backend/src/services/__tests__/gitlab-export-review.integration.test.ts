@@ -1169,10 +1169,17 @@ describe("exact GitLab export review", () => {
           expect(init?.method ?? "GET").toBe("GET");
           if (url.searchParams.get("page") !== "1") {
             expect(url.searchParams.get("page")).toBe("2");
-            return Response.json([{ path, name: "extra.RPY", type: "blob" }]);
+            return Response.json(
+              [{ path, name: "extra.RPY", type: "blob" }],
+              pagination === "next-page header"
+                ? { headers: { "x-next-page": "", "x-total-pages": "2" } }
+                : undefined
+            );
           }
           return pagination === "next-page header"
-            ? Response.json([], { headers: { "x-next-page": "2" } })
+            ? Response.json([], {
+                headers: { "x-next-page": "2", "x-total-pages": "2" },
+              })
             : Response.json(
                 Array.from({ length: 100 }, (_, index) => ({
                   path: `images/asset-${index}.png`,
@@ -1238,6 +1245,44 @@ describe("exact GitLab export review", () => {
           : "exceeds the export scan limit"
       );
       expect(tree).toHaveBeenCalledTimes(lastPage);
+      expect(await snapshot()).toEqual(before);
+      expect(publicationGuard.createPublicationGuard).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ["contradictory terminal", { "x-next-page": "", "x-total-pages": "2" }],
+    [
+      "contradictory continuation",
+      { "x-next-page": "2", "x-total-pages": "1" },
+    ],
+    ["malformed total", { "x-total-pages": "invalid" }],
+  ] as const)(
+    "rejects confirmation before publishing with %s pagination headers",
+    async (_kind, headers) => {
+      await db
+        .insert(variables)
+        .values({ projectId, key: "has_key", authoredDefault: true });
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      vi.mocked(repository.listExportRpyFiles).mockRestore();
+      vi.spyOn(integration, "getDecryptedToken").mockResolvedValue(
+        "test-token"
+      );
+      const tree = vi
+        .spyOn(apiClient, "fetchWithTimeout")
+        .mockImplementation(async (input) =>
+          Response.json([], {
+            headers:
+              new URL(input).searchParams.get("page") === "1" ? headers : {},
+          })
+        );
+      const before = await snapshot();
+      const publish = mockCommit();
+      await expect(
+        exportToGitlab(projectId, userId, "main", undefined, review.reviewToken)
+      ).rejects.toThrow(/invalid GitLab repository tree pagination/i);
+      expect(tree).toHaveBeenCalledOnce();
       expect(await snapshot()).toEqual(before);
       expect(publicationGuard.createPublicationGuard).not.toHaveBeenCalled();
       expect(publish).not.toHaveBeenCalled();

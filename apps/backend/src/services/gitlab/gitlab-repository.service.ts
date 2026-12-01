@@ -529,11 +529,22 @@ export async function _listFilesWithAuth(
     if (nextPage && nextPage !== String(page + 1)) {
       throw new Error("GitLab repository tree pagination did not advance");
     }
+    const totalPageCount = Number(totalPages);
+    const totalHasNext = totalPageCount > page;
+    if (
+      totalPages !== null &&
+      (!/^\d+$/.test(totalPages) ||
+        !Number.isSafeInteger(totalPageCount) ||
+        (totalPageCount < page && items.length > 0) ||
+        (nextPage !== null && Boolean(nextPage) !== totalHasNext))
+    ) {
+      throw new Error("Invalid GitLab repository tree pagination metadata");
+    }
     const hasNext =
       nextPage !== null
         ? nextPage !== ""
         : totalPages !== null
-          ? Number(totalPages) > page
+          ? totalHasNext
           : items.length === perPage;
     if (!hasNext) break;
     if (page * perPage > maxOffset) {
