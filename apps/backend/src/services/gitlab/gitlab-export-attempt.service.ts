@@ -23,7 +23,10 @@ import {
   GITLAB_EXPORT_ATTEMPT_UNCERTAIN,
   GITLAB_EXPORT_HISTORY_IN_PROGRESS,
 } from "./gitlab-error.helpers.js";
-import { matchesRemoteDeclarations } from "./gitlab-export-dependencies.js";
+import {
+  findUntrackedDeclarationConflict,
+  matchesRemoteDeclarations,
+} from "./gitlab-export-dependencies.js";
 import {
   assertGitlabRepositoryIdentity,
   getBranchCommitSha,
@@ -456,6 +459,18 @@ export async function verifyExportAttempt(
     throw new Error(GITLAB_EXPORT_HISTORY_IN_PROGRESS);
   }
   if (!match) throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
+  if (
+    match.parent !== attempt.baseRevision &&
+    (await findUntrackedDeclarationConflict(
+      attempt.projectId,
+      userId,
+      attempt,
+      match.parent,
+      attempt.snapshot.declarations
+    ))
+  ) {
+    throw new Error(GITLAB_EXPORT_ATTEMPT_UNCERTAIN);
+  }
   if (
     !(await matchesRemoteDeclarations(
       attempt.projectId,

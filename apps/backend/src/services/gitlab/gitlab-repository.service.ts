@@ -30,6 +30,9 @@ import type {
   GitlabTreeItem,
 } from "../gitlab.types.js";
 
+// GitLab's default offset pagination limit. Export must not use a partial tree.
+const EXPORT_TREE_MAX_OFFSET = 50_000;
+
 export async function listGitlabRepositories(
   userId: string,
   gitlabUrl?: string
@@ -473,6 +476,7 @@ export async function getBranchCommitSha(
  * @param gitlabProjectId - GitLab project ID
  * @param branch - The branch to search
  * @param fileFilter - Optional filter predicate (default: name ends with ".rpy")
+ * @param maxOffset - Optional abort threshold for an incomplete tree
  * @returns Array of file info
  */
 export async function _listFilesWithAuth(
@@ -480,7 +484,8 @@ export async function _listFilesWithAuth(
   url: string,
   gitlabProjectId: string,
   branch: string,
-  fileFilter?: (item: { name: string; path: string }) => boolean
+  fileFilter?: (item: { name: string; path: string }) => boolean,
+  maxOffset = Infinity
 ): Promise<Array<{ name: string; path: string }>> {
   const effectiveFilter =
     fileFilter ||
@@ -518,13 +523,34 @@ export async function _listFilesWithAuth(
       }
     }
 
-    // Check pagination
+    // GitLab omits total counts for large trees.
+    const nextPage = response.headers.get("x-next-page");
     const totalPages = response.headers.get("x-total-pages");
-    if (totalPages && parseInt(totalPages) > page) {
-      page++;
-    } else {
-      break;
+    if (nextPage && nextPage !== String(page + 1)) {
+      throw new Error("GitLab repository tree pagination did not advance");
     }
+    const totalPageCount = Number(totalPages);
+    const totalHasNext = totalPageCount > page;
+    if (
+      totalPages !== null &&
+      (!/^\d+$/.test(totalPages) ||
+        !Number.isSafeInteger(totalPageCount) ||
+        (totalPageCount < page && items.length > 0) ||
+        (nextPage !== null && Boolean(nextPage) !== totalHasNext))
+    ) {
+      throw new Error("Invalid GitLab repository tree pagination metadata");
+    }
+    const hasNext =
+      nextPage !== null
+        ? nextPage !== ""
+        : totalPages !== null
+          ? totalHasNext
+          : items.length === perPage;
+    if (!hasNext) break;
+    if (page * perPage > maxOffset) {
+      throw new Error("GitLab repository tree exceeds the export scan limit");
+    }
+    page++;
   } while (true); // eslint-disable-line no-constant-condition -- Valid pagination pattern with break condition inside loop
 
   return files;
@@ -562,6 +588,29 @@ export async function listRpyFiles(
   const gitlabProjectId = String(repoLink.gitlabProjectId);
 
   return _listFilesWithAuth(token, url, gitlabProjectId, branch, fileFilter);
+}
+
+/** List scripts at an immutable export revision in the same linked repository. */
+export async function listExportRpyFiles(
+  projectId: string,
+  userId: string,
+  repository: GitlabRepositoryIdentity,
+  revision: string
+): Promise<Array<{ name: string; path: string }>> {
+  await requireProjectOwnership(projectId, userId);
+  const link = await getRepositoryLink(projectId);
+  if (!link) throw new RepositoryNotLinkedError();
+  assertGitlabRepositoryIdentity(repository, link);
+  const token = await getDecryptedToken(userId);
+  const url = validateGitLabUrl(link.gitlabUrl || undefined);
+  return _listFilesWithAuth(
+    token,
+    url,
+    String(link.gitlabProjectId),
+    revision,
+    ({ name }) => name.toLowerCase().endsWith(".rpy"),
+    EXPORT_TREE_MAX_OFFSET
+  );
 }
 
 /**

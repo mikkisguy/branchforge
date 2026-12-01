@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { getDb } from "../../db/index.js";
 import type { Transaction } from "../../db/types.js";
 import {
@@ -153,6 +153,9 @@ beforeEach(async () => {
       contentSha256: null,
       blobId: null,
     })
+  );
+  vi.spyOn(repository, "listExportRpyFiles").mockImplementation(async () =>
+    [...remote.keys()].map((path) => ({ name: path.split("/").at(-1)!, path }))
   );
 });
 
@@ -1144,7 +1147,236 @@ describe("exact GitLab export review", () => {
     }
   );
 
-  it.each(["source declaration", "generated declaration", "unrelated line"])(
+  it.each(["next-page header", "full page without headers"])(
+    "finds remote-only declarations after a %s at the reviewed revision",
+    async (pagination) => {
+      const path = "game/extra.RPY";
+      await db
+        .insert(variables)
+        .values({ projectId, key: "has_key", authoredDefault: true });
+      remote.set(path, { content: "default has_key = False", revision });
+      vi.mocked(repository.listExportRpyFiles).mockRestore();
+      vi.spyOn(integration, "getDecryptedToken").mockResolvedValue(
+        "test-token"
+      );
+      const tree = vi
+        .spyOn(apiClient, "fetchWithTimeout")
+        .mockImplementation(async (input, init) => {
+          const url = new URL(input);
+          expect(url.pathname).toBe("/api/v4/projects/42/repository/tree");
+          expect(url.searchParams.get("ref")).toBe(base);
+          expect(url.searchParams.get("recursive")).toBe("true");
+          expect(init?.method ?? "GET").toBe("GET");
+          if (url.searchParams.get("page") !== "1") {
+            expect(url.searchParams.get("page")).toBe("2");
+            return Response.json(
+              [{ path, name: "extra.RPY", type: "blob" }],
+              pagination === "next-page header"
+                ? { headers: { "x-next-page": "", "x-total-pages": "2" } }
+                : undefined
+            );
+          }
+          return pagination === "next-page header"
+            ? Response.json([], {
+                headers: { "x-next-page": "2", "x-total-pages": "2" },
+              })
+            : Response.json(
+                Array.from({ length: 100 }, (_, index) => ({
+                  path: `images/asset-${index}.png`,
+                  name: `asset-${index}.png`,
+                  type: "blob",
+                }))
+              );
+        });
+      const before = await snapshot();
+      await expect(
+        reviewGitlabExport(projectId, userId, "main")
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        userMessage: expect.stringMatching(
+          /resolve the duplicate declaration.*game\/extra\.RPY/i
+        ),
+      });
+      expect(tree).toHaveBeenCalledTimes(2);
+      expect(repository.getFileContentWithMetadata).toHaveBeenCalledWith(
+        projectId,
+        userId,
+        path,
+        base,
+        undefined,
+        expect.objectContaining({ gitlabProjectId: 42 })
+      );
+      expect(await snapshot()).toEqual(before);
+      expect(publicationGuard.createPublicationGuard).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ["repeated next page", 2],
+    ["tree over the offset limit", 501],
+  ] as const)(
+    "rejects confirmation before publishing when GitLab returns a %s",
+    async (pagination, lastPage) => {
+      await db
+        .insert(variables)
+        .values({ projectId, key: "has_key", authoredDefault: true });
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      vi.mocked(repository.listExportRpyFiles).mockRestore();
+      vi.spyOn(integration, "getDecryptedToken").mockResolvedValue(
+        "test-token"
+      );
+      const tree = vi
+        .spyOn(apiClient, "fetchWithTimeout")
+        .mockImplementation(async (input) => {
+          const page = Number(new URL(input).searchParams.get("page"));
+          expect(page).toBeLessThanOrEqual(lastPage);
+          const next = pagination === "repeated next page" ? 2 : page + 1;
+          return Response.json([], {
+            headers: { "x-next-page": String(next) },
+          });
+        });
+      const before = await snapshot();
+      const publish = mockCommit();
+      await expect(
+        exportToGitlab(projectId, userId, "main", undefined, review.reviewToken)
+      ).rejects.toThrow(
+        pagination === "repeated next page"
+          ? "pagination did not advance"
+          : "exceeds the export scan limit"
+      );
+      expect(tree).toHaveBeenCalledTimes(lastPage);
+      expect(await snapshot()).toEqual(before);
+      expect(publicationGuard.createPublicationGuard).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ["contradictory terminal", { "x-next-page": "", "x-total-pages": "2" }],
+    [
+      "contradictory continuation",
+      { "x-next-page": "2", "x-total-pages": "1" },
+    ],
+    ["malformed total", { "x-total-pages": "invalid" }],
+  ] as const)(
+    "rejects confirmation before publishing with %s pagination headers",
+    async (_kind, headers) => {
+      await db
+        .insert(variables)
+        .values({ projectId, key: "has_key", authoredDefault: true });
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      vi.mocked(repository.listExportRpyFiles).mockRestore();
+      vi.spyOn(integration, "getDecryptedToken").mockResolvedValue(
+        "test-token"
+      );
+      const tree = vi
+        .spyOn(apiClient, "fetchWithTimeout")
+        .mockImplementation(async (input) =>
+          Response.json([], {
+            headers:
+              new URL(input).searchParams.get("page") === "1" ? headers : {},
+          })
+        );
+      const before = await snapshot();
+      const publish = mockCommit();
+      await expect(
+        exportToGitlab(projectId, userId, "main", undefined, review.reviewToken)
+      ).rejects.toThrow(/invalid GitLab repository tree pagination/i);
+      expect(tree).toHaveBeenCalledOnce();
+      expect(await snapshot()).toEqual(before);
+      expect(publicationGuard.createPublicationGuard).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(["harmless", "conflicting"])(
+    "rechecks a %s remote-only script added between review and confirmation",
+    async (change) => {
+      await db
+        .insert(variables)
+        .values({ projectId, key: "has_key", authoredDefault: true });
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      head = "d".repeat(40);
+      remote.set("game/extra.rpy", {
+        content:
+          change === "harmless"
+            ? "default other_key = 1"
+            : "default has_key = False",
+        revision: head,
+      });
+      const publish = mockCommit();
+      const before = await snapshot();
+      const confirm = exportToGitlab(
+        projectId,
+        userId,
+        "main",
+        undefined,
+        review.reviewToken
+      );
+      if (change === "harmless") {
+        await expect(confirm).resolves.toMatchObject({ status: "COMPLETED" });
+        expect(publish.mock.calls[0][0]).toMatchObject({
+          parent: "d".repeat(40),
+        });
+      } else {
+        await expect(confirm).rejects.toThrow(
+          /resolve the duplicate declaration.*game\/extra\.rpy/i
+        );
+        expect(publish).not.toHaveBeenCalled();
+        expect(await snapshot()).toEqual(before);
+      }
+    }
+  );
+
+  it.each(["overwrite", "delete"])(
+    "ignores the remote preimage of a script the batch will %s",
+    async (action) => {
+      const path = "game/obsolete.rpy";
+      await addUnchangedSource(path, "default has_key = False");
+      const [file] = await db
+        .select()
+        .from(projectFiles)
+        .where(
+          and(
+            eq(projectFiles.projectId, projectId),
+            eq(projectFiles.filePath, path)
+          )
+        );
+      await db
+        .insert(variables)
+        .values({ projectId, key: "has_key", authoredDefault: true });
+      if (action === "delete") {
+        await deleteProjectFile(file.id, userId);
+      } else {
+        const content = "# obsolete declaration removed";
+        await db
+          .update(projectFiles)
+          .set({ content, contentHash: calculateContentHash(content) })
+          .where(eq(projectFiles.id, file.id));
+      }
+
+      const publish = mockCommit();
+      const review = await reviewGitlabExport(projectId, userId, "main");
+      expect(review.actions).toContainEqual({
+        action: action === "delete" ? "delete" : "update",
+        filePath: path,
+      });
+      await expect(
+        exportToGitlab(projectId, userId, "main", undefined, review.reviewToken)
+      ).resolves.toMatchObject({ status: "COMPLETED" });
+      expect(summaries(publish.mock.calls[0][0].actions)).toEqual(
+        review.actions
+      );
+    }
+  );
+
+  it.each([
+    "source declaration",
+    "generated declaration",
+    "unrelated line",
+    "new conflicting script",
+    "new harmless script",
+  ])(
     "revalidates after a conditional push loses the ref race against an edit to %s",
     async (change) => {
       const sourcePath = "game/screens.rpy";
@@ -1175,6 +1407,17 @@ describe("exact GitLab export review", () => {
             content: generated.replace("True", "False"),
             revision: next,
           });
+        else if (
+          change === "new conflicting script" ||
+          change === "new harmless script"
+        )
+          remote.set("game/extra.rpy", {
+            content:
+              change === "new conflicting script"
+                ? "default has_key = False"
+                : "default other_key = 1",
+            revision: next,
+          });
         else
           remote.set(sourcePath, {
             content:
@@ -1194,7 +1437,7 @@ describe("exact GitLab export review", () => {
         undefined,
         review.reviewToken
       );
-      if (change === "unrelated line") {
+      if (change === "unrelated line" || change === "new harmless script") {
         publish.mockImplementationOnce(async (request) => {
           expect(request.parent).toBe(next);
           expect((await snapshot()).attempts[0]?.baseRevision).toBe(next);
@@ -1206,6 +1449,15 @@ describe("exact GitLab export review", () => {
           commitId: commit,
         });
         expect(publish).toHaveBeenCalledTimes(2);
+      } else if (change === "new conflicting script") {
+        await expect(confirm).resolves.toMatchObject({
+          status: "FAILED",
+          errorMessage: expect.stringMatching(
+            /resolve the duplicate declaration.*game\/extra\.rpy/i
+          ),
+        });
+        expect(publish).toHaveBeenCalledOnce();
+        expect(conditionalPush.releasePublicationGuard).toHaveBeenCalledOnce();
       } else {
         await expect(confirm).rejects.toThrow(/Refresh the review/);
         expect(publish).toHaveBeenCalledOnce();

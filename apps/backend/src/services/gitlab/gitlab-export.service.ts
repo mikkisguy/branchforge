@@ -97,6 +97,7 @@ import {
 } from "./gitlab-publication-guard.js";
 import {
   declarationFingerprint,
+  findUntrackedDeclarationConflict,
   matchesRemoteDeclarations,
   readRemoteDeclarations,
 } from "./gitlab-export-dependencies.js";
@@ -148,6 +149,7 @@ import {
   createPreflightSourceMissingError,
   createPreflightRemoteChangedError,
   createPreflightFileExistsError,
+  createRemoteDeclarationConflict,
   toUserFacingExportError,
 } from "./gitlab-error.helpers.js";
 
@@ -908,7 +910,7 @@ async function planGitlabExport(
         .filter(({ filePath }) => !writtenPaths.has(filePath))
         .sort((a, b) => a.filePath.localeCompare(b.filePath))
     : [];
-  const declarations = {
+  const trackedDeclarations = {
     keys: [...declarationKeys].sort(),
     files: await readRemoteDeclarations(
       projectId,
@@ -922,12 +924,13 @@ async function planGitlabExport(
   for (const [index, file] of unwrittenSources.entries()) {
     if (
       declarationFingerprint(file.content, declarationKeys) !==
-      declarations.files[index].hash
+      trackedDeclarations.files[index].hash
     )
       throw createPreflightRemoteChangedError(file.filePath);
   }
 
   // Generated files share the single atomic commit.
+  const unchangedGeneratedPaths: string[] = [];
   const generatedActions = await buildGeneratedActions(
     projectId,
     userId,
@@ -939,8 +942,9 @@ async function planGitlabExport(
     occupiedPaths,
     excludedTags,
     repository,
-    (path, remote) => {
+    (path, remote, matchesGeneratedContent) => {
       beforeByPath.set(path, exportFilePreimage(path, remote));
+      if (matchesGeneratedContent) unchangedGeneratedPaths.push(path);
     }
   );
 
@@ -968,6 +972,29 @@ async function planGitlabExport(
   }
 
   const allActions = [...plan.actions, ...generatedActions];
+  // Changed paths get their post-export content from the reviewed batch.
+  // Unchanged local sources and matched generated files are validated separately.
+  const declarations = {
+    ...trackedDeclarations,
+    excludedRemotePaths: [
+      ...new Set([
+        ...activeFiles.map(({ filePath }) => filePath),
+        ...allActions.flatMap(({ filePath, previousPath }) =>
+          previousPath ? [filePath, previousPath] : [filePath]
+        ),
+        ...unchangedGeneratedPaths,
+      ]),
+    ].sort(),
+  };
+  const untrackedConflict = await findUntrackedDeclarationConflict(
+    projectId,
+    userId,
+    repository,
+    base.revision,
+    declarations
+  );
+  if (untrackedConflict)
+    throw createRemoteDeclarationConflict(untrackedConflict);
 
   const updatedPaths = new Set(
     plan.actions
@@ -1124,6 +1151,17 @@ async function validateRemoteExportPlan(
     })
   )
     throw staleReview();
+  if (currentBase.revision !== planned.base.revision) {
+    const untrackedConflict = await findUntrackedDeclarationConflict(
+      projectId,
+      userId,
+      planned.repository,
+      currentBase.revision,
+      planned.declarations
+    );
+    if (untrackedConflict)
+      throw createRemoteDeclarationConflict(untrackedConflict);
+  }
   return currentBase.revision;
 }
 
