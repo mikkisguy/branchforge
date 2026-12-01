@@ -30,6 +30,13 @@ describe("formatGitLabSyncError", () => {
     expect(formatGitLabSyncError(message, "export")).toBe(message);
   });
 
+  it.each([
+    "Conflict: resolve the duplicate declaration before retrying. GitLab file: game/extra.rpy",
+    "Conflict: resolve the duplicate declaration in the unimported GitLab source before retrying.",
+  ])("preserves remote declaration guidance", (message) => {
+    expect(formatGitLabSyncError(message, "export")).toBe(message);
+  });
+
   it.each(["export", "import"] as const)(
     "replaces internal error details for %s",
     (operation) => {

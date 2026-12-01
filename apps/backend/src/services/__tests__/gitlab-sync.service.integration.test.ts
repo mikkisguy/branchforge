@@ -215,6 +215,7 @@ describe("GitLabSyncService (Integration)", () => {
 
   beforeEach(async () => {
     vi.restoreAllMocks();
+    vi.spyOn(gitlabRepoService, "listExportRpyFiles").mockResolvedValue([]);
     vi.spyOn(gitlabRepoService, "getBranchCommitSha").mockResolvedValue(
       testCommitId("existing-sha")
     );

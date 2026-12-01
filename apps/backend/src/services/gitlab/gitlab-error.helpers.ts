@@ -16,6 +16,10 @@ const GENERATED_PATH_CONFLICT_PREFIX =
   "Conflict: verify ownership of this generated file path in GitLab and BranchForge before retrying: ";
 const GENERATED_PATH_CONFLICT_MESSAGE =
   "Conflict: verify ownership of the generated file paths in GitLab and BranchForge before retrying.";
+const REMOTE_DECLARATION_CONFLICT_PREFIX =
+  "Conflict: resolve the duplicate declaration before retrying. GitLab file: ";
+const REMOTE_DECLARATION_CONFLICT_MESSAGE =
+  "Conflict: resolve the duplicate declaration in the unimported GitLab source before retrying.";
 
 export const GITLAB_EXPORT_BRANCH_UNCERTAIN =
   "Branch creation could not be verified. The branch may remain at its base. Recover the previous export before retrying.";
@@ -67,6 +71,7 @@ const SAFE_EXPORT_MESSAGES: readonly string[] = [
   GITLAB_EXPORT_BRANCH_CREATE_REJECTED,
   "An operator confirmed the GitLab push did not apply. Retry the export.",
   GENERATED_PATH_CONFLICT_MESSAGE,
+  REMOTE_DECLARATION_CONFLICT_MESSAGE,
   GITLAB_EXPORT_ATTEMPT_UNCERTAIN,
   GITLAB_EXPORT_HISTORY_IN_PROGRESS,
   GITLAB_EXPORT_ATTEMPT_CHANGED,
@@ -99,6 +104,7 @@ const GENERIC_SYNC_MESSAGE =
 // path, which is a user-controlled project path and safe to echo.
 const PREFLIGHT_CONFLICT_PREFIXES: readonly string[] = [
   GENERATED_PATH_CONFLICT_PREFIX,
+  REMOTE_DECLARATION_CONFLICT_PREFIX,
   "Conflict: expected source file not found on the remote: ",
   "Conflict: remote file changed since the last sync: ",
   "Conflict: file already exists on the remote: ",
@@ -156,6 +162,16 @@ export function createGeneratedPathConflictError(
       ? message
       : GENERATED_PATH_CONFLICT_MESSAGE
   );
+}
+
+export function createRemoteDeclarationConflict(path: string): ConflictError {
+  const message = REMOTE_DECLARATION_CONFLICT_PREFIX + path;
+  const guidance = isSafeGitLabSyncErrorMessage(message, "EXPORT")
+    ? message
+    : REMOTE_DECLARATION_CONFLICT_MESSAGE;
+  const error = new ConflictError(guidance);
+  error.userMessage = guidance;
+  return error;
 }
 
 /**
