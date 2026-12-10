@@ -91,9 +91,21 @@ describe("first dialogue in a placeholder label", () => {
       originalContent: source,
       updatedDialogue,
     });
-    for (const line of body.split("\n")) {
-      expect(result.split("\n")).toContain(line);
-    }
+    const dialogue = '    "First narration"\n    alice "First dialogue"';
+    const exit = body.match(/ {4}(?:return|jump ending|call helper)$/)?.[0];
+    const expected = exit
+      ? `label new_scene:\n${body.slice(0, -exit.length)}${dialogue}\n${exit}\n`
+      : `${source}\n${dialogue}`;
+    expect(result).toBe(expected);
+  });
+
+  it("keeps a second same-name placeholder when inserts are already consumed", () => {
+    const source = "label new_scene:\n    pass\n\nlabel new_scene:\n    pass\n";
+    expect(
+      reconstructRPYFile({ originalContent: source, updatedDialogue })
+    ).toBe(
+      'label new_scene:\n    "First narration"\n    alice "First dialogue"\n\nlabel new_scene:\n    pass\n'
+    );
   });
 
   it("retains pass in a label that already contains dialogue", () => {

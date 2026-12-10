@@ -279,8 +279,13 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
 
     if (currentLabel && placeholderLines.has(lineIndex)) {
       const indent = line.match(/^(\s*)/)?.[1] || "";
-      flushInserts(alignStates.get(currentLabel)!, result, indent);
-      continue;
+      // A shared alignment cursor may already be consumed by an earlier block.
+      // Keep the suite valid unless dialogue was actually emitted here.
+      if (
+        flushRemainingInserts(alignStates.get(currentLabel)!, result, indent)
+      ) {
+        continue;
+      }
     }
 
     // Track menu block nesting: push on menu:, pop on dedent.
