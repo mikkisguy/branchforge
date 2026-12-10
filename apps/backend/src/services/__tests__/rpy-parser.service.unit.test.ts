@@ -1555,6 +1555,7 @@ label ending:
         ]),
       });
       expect(populated).toContain('    "New dialogue"');
+      expect(populated).not.toMatch(/^\s*pass\s*$/m);
       expect(populated.match(/^\s*return$/gm)).toHaveLength(1);
       expect(populated.match(/^\s*jump ending$/gm)).toHaveLength(1);
       expect(populated.indexOf("label middle:")).toBeLessThan(

@@ -172,6 +172,37 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
     });
   }
 
+  // Only an otherwise empty label's bare pass is a placeholder. Count every
+  // non-comment statement, including block headers, so nested/authored passes
+  // cannot qualify. Keep inline-comment passes rather than discard their text.
+  const placeholderLines = new Set<number>();
+  for (const block of labelBlocks) {
+    if (
+      !updatedDialogue.get(block.name)?.length ||
+      originalByLabel.get(block.name)?.length ||
+      skipLines.has(block.startLine)
+    ) {
+      continue;
+    }
+    let soleStatement: number | undefined;
+    for (let i = block.startLine + 1; i <= block.endLine; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (soleStatement !== undefined) {
+        soleStatement = undefined;
+        break;
+      }
+      soleStatement = i;
+    }
+    if (
+      soleStatement !== undefined &&
+      lines[soleStatement].trim() === "pass" &&
+      !skipLines.has(soleStatement)
+    ) {
+      placeholderLines.add(soleStatement);
+    }
+  }
+
   let currentLabel: string | null = null;
   const labelIndentation = new Map<string, string>();
   let lastDialogueIndent = "    ";
@@ -243,6 +274,12 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
     // Skip screen/init interiors for dialogue mutation (still emit the line)
     if (skipLines.has(lineIndex)) {
       result.push(line);
+      continue;
+    }
+
+    if (currentLabel && placeholderLines.has(lineIndex)) {
+      const indent = line.match(/^(\s*)/)?.[1] || "";
+      flushInserts(alignStates.get(currentLabel)!, result, indent);
       continue;
     }
 
