@@ -146,6 +146,8 @@ export interface GitlabExportAttemptSnapshot {
   declarations?: {
     keys: string[];
     files: Array<{ path: string; hash: string }>;
+    // Absent on attempts saved before remote-only declaration discovery.
+    excludedRemotePaths?: string[];
   };
   files: Array<{
     id: string;

@@ -1,7 +1,10 @@
 import type { GitlabExportAttemptSnapshot } from "../../db/schema/index.js";
 import { calculateContentHash } from "../../lib/hash.js";
 import { collectGlobalDeclarationLines } from "../rpy-statements.service.js";
-import { getFileContentWithMetadata } from "./gitlab-repository.service.js";
+import {
+  getFileContentWithMetadata,
+  listExportRpyFiles,
+} from "./gitlab-repository.service.js";
 import type { GitlabRepositoryIdentity } from "./gitlab-repository.service.js";
 
 type Dependencies = NonNullable<GitlabExportAttemptSnapshot["declarations"]>;
@@ -101,4 +104,45 @@ export async function matchesRemoteDeclarations(
     expected.keys
   );
   return actual.every(({ hash }, index) => hash === expected.files[index].hash);
+}
+
+/** Search scripts that will survive the reviewed actions and are unknown locally. */
+export async function findUntrackedDeclarationConflict(
+  projectId: string,
+  userId: string,
+  repository: GitlabRepositoryIdentity,
+  revision: string,
+  dependencies: Dependencies | undefined
+): Promise<string | undefined> {
+  if (!dependencies?.keys.length || !dependencies.excludedRemotePaths) return;
+  const keys = new Set(dependencies.keys);
+  const excluded = new Set(dependencies.excludedRemotePaths);
+  const paths = (
+    await listExportRpyFiles(projectId, userId, repository, revision)
+  )
+    .map(({ path }) => path)
+    .filter((path) => !excluded.has(path))
+    .sort();
+  for (let i = 0; i < paths.length; i += 5) {
+    const matches = await Promise.all(
+      paths.slice(i, i + 5).map(async (path) => {
+        const { content } = await getFileContentWithMetadata(
+          projectId,
+          userId,
+          path,
+          revision,
+          undefined,
+          repository
+        );
+        if (content === null) {
+          throw new Error("A listed GitLab script could not be read");
+        }
+        for (const key of collectGlobalDeclarationLines(content).values()) {
+          if (keys.has(key)) return path;
+        }
+      })
+    );
+    const conflict = matches.find((path) => path !== undefined);
+    if (conflict !== undefined) return conflict;
+  }
 }

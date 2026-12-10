@@ -6,6 +6,7 @@ const SAFE_EXPORT_MESSAGES: readonly string[] = [
   "BranchForge could not verify the previous GitLab push. Check the target branch and retry the same push, or contact your administrator.",
   "The previous GitLab push no longer matches this repository, branch, or pending file operations. Review the pending changes before retrying.",
   "Conflict: verify ownership of the generated file paths in GitLab and BranchForge before retrying.",
+  "Conflict: resolve the duplicate declaration in the unimported GitLab source before retrying.",
   "Server restarted while sync was in progress",
   "A character cannot be excluded until its source can be preserved.",
   "Export failed. Link a GitLab repository in project settings, then try again.",
@@ -25,6 +26,7 @@ const SAFE_IMPORT_MESSAGES: readonly string[] = [
 
 const PREFLIGHT_CONFLICT_PREFIXES: readonly string[] = [
   "Conflict: verify ownership of this generated file path in GitLab and BranchForge before retrying: ",
+  "Conflict: resolve the duplicate declaration before retrying. GitLab file: ",
   "Conflict: expected source file not found on the remote: ",
   "Conflict: remote file changed since the last sync: ",
   "Conflict: file already exists on the remote: ",

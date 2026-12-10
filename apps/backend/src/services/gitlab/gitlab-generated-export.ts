@@ -40,7 +40,8 @@ export async function buildGeneratedActions(
   repository: GitlabRepositoryIdentity,
   recordRemote?: (
     path: string,
-    remote: Awaited<ReturnType<typeof getFileContentWithMetadata>>
+    remote: Awaited<ReturnType<typeof getFileContentWithMetadata>>,
+    matchesGeneratedContent: boolean
   ) => void
 ): Promise<BatchCommitAction[]> {
   const sourceOwnedKeys = collectSourceOwnedRpySymbolKeys(
@@ -115,7 +116,7 @@ export async function buildGeneratedActions(
         repository
       );
 
-      recordRemote?.(filePath, remote);
+      recordRemote?.(filePath, remote, remote.content === content);
       if (remote.content === null && !hasRows) return null;
       if (remote.content === content) return null;
       if (
