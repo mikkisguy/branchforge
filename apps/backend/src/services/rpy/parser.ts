@@ -851,9 +851,11 @@ export function parseRPYFileWithLabels(
           const choiceTrimmed = choiceLine.trim();
           const choiceIndent = choiceLine.search(/\S/);
 
-          // Exit if we're no longer in the menu (indentation decreased)
-          // Empty lines are skipped, not treated as exit conditions
-          if (choiceTrimmed && choiceIndent <= menuIndent) {
+          // Comments, like blank lines, do not change menu membership.
+          if (!choiceTrimmed || choiceTrimmed.startsWith("#")) continue;
+
+          // Exit if we're no longer in the menu (indentation decreased).
+          if (choiceIndent <= menuIndent) {
             break;
           }
 
@@ -913,8 +915,8 @@ export function parseRPYFileWithLabels(
               const bodyTrimmed = bodyLine.trim();
               const bodyIndent = bodyLine.search(/\S/);
 
-              // Skip empty lines
-              if (!bodyTrimmed) continue;
+              // Comment-only dedents do not end a choice body either.
+              if (!bodyTrimmed || bodyTrimmed.startsWith("#")) continue;
 
               // Exit choice block if indentation decreased
               if (bodyIndent <= choiceBodyIndent) break;

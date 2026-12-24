@@ -21,6 +21,7 @@ export function removeLabelFromRPYContent(
   let skipMode = false;
   let skipIndent = -1;
   let labelCount = 0;
+  let pendingTrivia: string[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -30,6 +31,9 @@ export function removeLabelFromRPYContent(
     const labelMatch = line.match(RENPY_LABEL_REGEX);
     if (labelMatch) {
       const currentLabel = labelMatch[1];
+      // Comments before a genuine boundary belong to the following source.
+      result.push(...pendingTrivia);
+      pendingTrivia = [];
 
       if (currentLabel === labelToRemove) {
         // Start skipping this label
@@ -45,34 +49,36 @@ export function removeLabelFromRPYContent(
       }
     }
 
-    // If we're in skip mode, skip lines that are indented more than the label
     if (skipMode) {
-      // Compute lineIndent first before checking for empty lines
-      // This ensures we properly detect when we've exited the label block
-      const lineIndent =
-        trimmed.length === 0 ? skipIndent + 1 : line.search(/\S/);
-
-      if (lineIndent > skipIndent) {
-        // This line belongs to the label we're removing (or is empty line within the block)
+      // Defer trivia until a statement tells us whether it is internal to the
+      // removed body or belongs to the source following it.
+      if (!trimmed || trimmed.startsWith("#")) {
+        pendingTrivia.push(line);
         continue;
-      } else {
-        // We've exited the label block
-        skipMode = false;
       }
+      if (line.search(/\S/) > skipIndent) {
+        pendingTrivia = [];
+        continue;
+      }
+      result.push(...pendingTrivia);
+      pendingTrivia = [];
+      skipMode = false;
     }
 
     // Keep all other lines
     result.push(line);
   }
 
-  // If we removed the last/only label, add a minimal return statement at the end
-  // to keep the RPY file syntactically valid
+  // Preserve trailing comments when the removed label reaches EOF.
+  result.push(...pendingTrivia);
+
+  // Preserve the existing normalization when the last label was removed.
   if (labelCount > 0) {
     const finalContent = result.join("\n");
     // Check if there are any labels left
     const hasLabels = /^\s*label\s+/m.test(finalContent);
     if (!hasLabels) {
-      // No labels left, return a minimal valid RPY file
+      // No labels left; retain any remaining non-label source.
       return finalContent.trim() + "\n";
     }
   }
@@ -207,14 +213,17 @@ export function addLabelToRPYContent(
     const labelMatch = line.match(RENPY_LABEL_REGEX);
     if (labelMatch && labelMatch[1] === afterLabelName) {
       // Found the label - now find the end of its block
-      insertAfterLine = i;
       labelIndent = line.search(/\S/);
 
-      // Scan forward to find end of label block
+      // Comments and blanks do not end a body. Keep the insertion before
+      // trailing trivia so comments introducing the next block stay with it.
+      let lastBodyLine = i;
+      let foundBoundary = false;
       for (let j = i + 1; j < lines.length; j++) {
         const nextLine = lines[j];
         const nextTrimmed = nextLine.trim();
         const nextIndent = nextLine.search(/\S/);
+        if (!nextTrimmed || nextTrimmed.startsWith("#")) continue;
 
         // End of block: next label or dedent to/above label level
         const nextLabelMatch = nextLine.match(RENPY_LABEL_REGEX);
@@ -222,16 +231,13 @@ export function addLabelToRPYContent(
           nextLabelMatch ||
           (nextTrimmed.length > 0 && nextIndent <= labelIndent)
         ) {
-          insertAfterLine = j - 1;
+          foundBoundary = true;
           break;
         }
+        lastBodyLine = j;
       }
 
-      // If label's block runs to EOF, insert at end of file
-      // This is detected when the inner loop completes without finding an end marker
-      if (insertAfterLine === i) {
-        insertAfterLine = lines.length - 1;
-      }
+      insertAfterLine = foundBoundary ? lastBodyLine : lines.length - 1;
 
       break;
     }
