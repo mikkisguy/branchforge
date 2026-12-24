@@ -116,4 +116,89 @@ describe("first dialogue in a placeholder label", () => {
       'label new_scene:\n    pass\n    "First narration"\n    alice "First dialogue"\n'
     );
   });
+
+  it.each(["    ", "  ", "\t"])(
+    "restores the placeholder after deleting all dialogue with indent %j",
+    (indent) => {
+      for (const suffix of [
+        "",
+        "\n\nlabel next:\n    return\n",
+        "\n\nscreen overlay():\n    pass\n",
+      ]) {
+        const originalContent = `label new_scene:\n${indent}# Before\n${indent}pass\n# After${suffix}`;
+        const populated = reconstructRPYFile({
+          originalContent,
+          updatedDialogue,
+        });
+        const emptied = reconstructRPYFile({
+          originalContent: populated,
+          updatedDialogue: new Map([["new_scene", []]]),
+        });
+        // Both inserted dialogue lines are removed, leaving one neutral suite.
+        expect(emptied).toBe(originalContent);
+        expect(
+          reconstructRPYFile({
+            originalContent: emptied,
+            updatedDialogue: new Map([["new_scene", []]]),
+          })
+        ).toBe(emptied);
+        expect(
+          reconstructRPYFile({ originalContent: emptied, updatedDialogue })
+        ).toBe(populated);
+      }
+    }
+  );
+
+  it.each(["return", "jump ending", "call helper"])(
+    "preserves authored pass and %s across a column-zero comment",
+    (exit) => {
+      const originalContent = `label new_scene:\n    pass\n# Authored comment\n    ${exit}\n`;
+      expect(reconstructRPYFile({ originalContent, updatedDialogue })).toBe(
+        `label new_scene:\n    pass\n# Authored comment\n    "First narration"\n    alice "First dialogue"\n    ${exit}\n`
+      );
+    }
+  );
+
+  it.each(["return", "jump ending", "call helper", "show alice", "pass"])(
+    "does not add a placeholder when %s survives dialogue deletion",
+    (statement) => {
+      const originalContent = `label new_scene:\n    "Delete me"\n# Keep comment\n    ${statement}\n`;
+      expect(
+        reconstructRPYFile({
+          originalContent,
+          updatedDialogue: new Map([["new_scene", []]]),
+        })
+      ).toBe(`label new_scene:\n# Keep comment\n    ${statement}\n`);
+    }
+  );
+
+  it("restores a single narration's suite at EOF without a newline", () => {
+    expect(
+      reconstructRPYFile({
+        originalContent: 'label new_scene:\n  "Delete me"',
+        updatedDialogue: new Map([["new_scene", []]]),
+      })
+    ).toBe("label new_scene:\n  pass");
+  });
+
+  it("keeps menu inserts outside the menu across a column-zero comment", () => {
+    const originalContent =
+      'label new_scene:\n    menu:\n        "Title"\n# Menu comment\n        "Continue":\n            pass\n    return\n';
+    expect(
+      reconstructRPYFile({
+        originalContent,
+        updatedDialogue: new Map([
+          [
+            "new_scene",
+            [
+              { speaker: null, text: "Title" },
+              { speaker: null, text: "After menu" },
+            ],
+          ],
+        ]),
+      })
+    ).toBe(
+      originalContent.replace("    return", '    "After menu"\n    return')
+    );
+  });
 });

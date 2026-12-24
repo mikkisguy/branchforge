@@ -125,7 +125,12 @@ export function parseLabelBoundaries(content: string): LabelBlock[] {
 
       // Check if we've exited the label block
       const nextLabelMatch = trimmed.match(RENPY_LABEL_REGEX);
-      if (nextLabelMatch || (trimmed.length > 0 && lineIndent <= labelIndent)) {
+      if (
+        nextLabelMatch ||
+        (trimmed.length > 0 &&
+          !trimmed.startsWith("#") &&
+          lineIndent <= labelIndent)
+      ) {
         // Remove trailing blank lines before exiting
         let actualEndLine = i - 1;
         while (

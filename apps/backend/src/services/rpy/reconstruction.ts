@@ -172,34 +172,38 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
     });
   }
 
-  // Only an otherwise empty label's bare pass is a placeholder. Count every
-  // non-comment statement, including block headers, so nested/authored passes
-  // cannot qualify. Keep inline-comment passes rather than discard their text.
+  // Classify whole label bodies, ignoring comments and blank lines. Only a sole
+  // bare pass is replaceable; a dialogue-only body needs a pass if it is emptied.
   const placeholderLines = new Set<number>();
+  const emptiedLabelLines = new Set<number>();
   for (const block of labelBlocks) {
-    if (
-      !updatedDialogue.get(block.name)?.length ||
-      originalByLabel.get(block.name)?.length ||
-      skipLines.has(block.startLine)
-    ) {
-      continue;
-    }
-    let soleStatement: number | undefined;
+    const updated = updatedDialogue.get(block.name);
+    if (!updated || skipLines.has(block.startLine)) continue;
+
+    const statements: number[] = [];
     for (let i = block.startLine + 1; i <= block.endLine; i++) {
       const trimmed = lines[i].trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      if (soleStatement !== undefined) {
-        soleStatement = undefined;
-        break;
-      }
-      soleStatement = i;
+      if (trimmed && !trimmed.startsWith("#")) statements.push(i);
     }
+
     if (
-      soleStatement !== undefined &&
-      lines[soleStatement].trim() === "pass" &&
-      !skipLines.has(soleStatement)
+      updated.length === 0 &&
+      statements.length > 0 &&
+      statements.every(
+        (i) =>
+          !skipLines.has(i) &&
+          isDialogueOrNarrationLine(lines[i].trim()).isDialogue
+      )
     ) {
-      placeholderLines.add(soleStatement);
+      emptiedLabelLines.add(statements[0]);
+    } else if (
+      updated.length > 0 &&
+      !originalByLabel.get(block.name)?.length &&
+      statements.length === 1 &&
+      lines[statements[0]].trim() === "pass" &&
+      !skipLines.has(statements[0])
+    ) {
+      placeholderLines.add(statements[0]);
     }
   }
 
@@ -255,7 +259,7 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
 
     // Exit the current label body when we leave its parsed range (e.g. top-level
     // screen / init / sibling block at label indent or above).
-    if (currentLabel && trimmed) {
+    if (currentLabel && trimmed && !trimmed.startsWith("#")) {
       const endLine = labelEndByName.get(currentLabel);
       const labelIndent = labelIndentByName.get(currentLabel) ?? 0;
       const lineIndent = line.search(/\S/);
@@ -273,6 +277,12 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
 
     // Skip screen/init interiors for dialogue mutation (still emit the line)
     if (skipLines.has(lineIndex)) {
+      result.push(line);
+      continue;
+    }
+
+    // Comments never change indentation-based block or menu membership.
+    if (trimmed.startsWith("#")) {
       result.push(line);
       continue;
     }
@@ -373,6 +383,10 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
         if (!labelIndentation.has(currentLabel)) {
           labelIndentation.set(currentLabel, indent);
         }
+      }
+
+      if (emptiedLabelLines.has(lineIndex)) {
+        result.push(`${indent}pass`);
       }
 
       // Do not flush inserts inside a menu — the menu title is a dialogue
