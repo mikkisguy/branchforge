@@ -21,7 +21,11 @@ export function removeLabelFromRPYContent(
   let skipMode = false;
   let skipIndent = -1;
   let labelCount = 0;
-  let pendingTrivia: string[] = [];
+  const pendingTrivia: string[] = [];
+  const flushTrivia = () => {
+    for (const line of pendingTrivia) result.push(line);
+    pendingTrivia.length = 0;
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -32,8 +36,7 @@ export function removeLabelFromRPYContent(
     if (labelMatch) {
       const currentLabel = labelMatch[1];
       // Comments before a genuine boundary belong to the following source.
-      result.push(...pendingTrivia);
-      pendingTrivia = [];
+      flushTrivia();
 
       if (currentLabel === labelToRemove) {
         // Start skipping this label
@@ -57,11 +60,10 @@ export function removeLabelFromRPYContent(
         continue;
       }
       if (line.search(/\S/) > skipIndent) {
-        pendingTrivia = [];
+        pendingTrivia.length = 0;
         continue;
       }
-      result.push(...pendingTrivia);
-      pendingTrivia = [];
+      flushTrivia();
       skipMode = false;
     }
 
@@ -70,7 +72,7 @@ export function removeLabelFromRPYContent(
   }
 
   // Preserve trailing comments when the removed label reaches EOF.
-  result.push(...pendingTrivia);
+  flushTrivia();
 
   // Preserve the existing normalization when the last label was removed.
   if (labelCount > 0) {

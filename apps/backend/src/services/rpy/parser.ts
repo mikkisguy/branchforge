@@ -183,6 +183,8 @@ export function extractChoices(
     const line = lines[i];
     const trimmed = line.trim();
 
+    if (!trimmed || trimmed.startsWith("#")) continue;
+
     // Track current label
     const labelMatch = line.match(RENPY_LABEL_REGEX);
     if (labelMatch) {
@@ -205,7 +207,6 @@ export function extractChoices(
     const lineIndent = line.search(/\S/);
     while (
       menuStack.length > 0 &&
-      trimmed &&
       lineIndent <= menuStack[menuStack.length - 1]
     ) {
       menuStack.pop();
@@ -236,8 +237,7 @@ export function extractChoices(
 
           const nextLineIndent = nextLine.search(/\S/);
 
-          // Skip empty/whitespace-only lines
-          if (!nextTrimmed) {
+          if (!nextTrimmed || nextTrimmed.startsWith("#")) {
             j++;
             continue;
           }
@@ -286,8 +286,7 @@ export function extractChoices(
 
           const nextLineIndent = nextLine.search(/\S/);
 
-          // Skip empty/whitespace-only lines
-          if (!nextTrimmed) {
+          if (!nextTrimmed || nextTrimmed.startsWith("#")) {
             j++;
             continue;
           }
@@ -628,6 +627,43 @@ export function extractCharacters(
   return characters;
 }
 
+// Import and Write Mode must identify exactly the same choice text. Keep the
+// original suffix so editing the label cannot change a condition or comment.
+export function matchMenuChoice(line: string) {
+  const quoted = line.match(
+    /^(\s*)(?:"((?:\\.|""|[^"\\])+)"|'((?:\\.|''|[^'\\])+)')((?:\s+(if\s+\S.*?)|\s*):(?:\s*#.*)?\s*)$/
+  );
+  if (quoted) {
+    const label =
+      quoted[2] !== undefined
+        ? quoted[2].replace(/\\"/g, '"').replace(/""/g, '"')
+        : quoted[3].replace(/\\'/g, "'").replace(/''/g, "'");
+    return {
+      indent: quoted[1],
+      label,
+      suffix: quoted[4],
+      condition: quoted[5]?.trimEnd(),
+    };
+  }
+
+  // Keep the existing unquoted choice shorthand, excluding statements.
+  const bare = line.match(/^(\s*)([a-zA-Z_][a-zA-Z0-9_ ]*?)(:\s*)$/);
+  if (
+    !bare ||
+    /^(?:if|else|elif|pass|jump|call|return|python|while|for|default|define|label|menu|init)\b/.test(
+      bare[2]
+    )
+  ) {
+    return null;
+  }
+  return {
+    indent: bare[1],
+    label: bare[2],
+    suffix: bare[3],
+    condition: undefined,
+  };
+}
+
 /**
  * Parse RPY file with proper label boundary tracking
  * This function correctly assigns dialogue to each label, fixing the bug where
@@ -837,15 +873,10 @@ export function parseRPYFileWithLabels(
       // Check for menu start
       if (trimmed === "menu:") {
         const menuIndent = line.search(/\S/);
-        const menuOptions: Array<{
-          label: string;
-          target: string | null;
-          lineNumber: number;
-          effects: Record<string, number>;
-          conditionFlags: string[];
-        }> = [];
+        const menuOptions: LabeledDialogue["menus"][number]["options"] = [];
 
-        // Look ahead for choice labels inside this menu
+        // Each nested menu is scanned separately by the outer source loop.
+        let nestedMenuIndent: number | null = null;
         for (let j = i + 1; j < lines.length; j++) {
           const choiceLine = lines[j];
           const choiceTrimmed = choiceLine.trim();
@@ -859,51 +890,18 @@ export function parseRPYFileWithLabels(
             break;
           }
 
-          // Try double-quoted, single-quoted, or unquoted choice
-          const doubleQuoteMatch = choiceTrimmed.match(/^"(.+)":/);
-          const singleQuoteMatch = choiceTrimmed.match(/^'(.+)':/);
-          const UNQUOTED_BLOCKLIST = new Set([
-            "if",
-            "else",
-            "elif",
-            "pass",
-            "jump",
-            "call",
-            "return",
-            "python",
-            "while",
-            "for",
-            "default",
-            "define",
-            "label",
-            "menu",
-            "init",
-          ]);
-          let unquotedMatch = null;
-          const rawUnquotedMatch = choiceTrimmed.match(
-            /^([a-zA-Z_][a-zA-Z0-9_ ]*):$/
-          );
-          if (
-            rawUnquotedMatch &&
-            !UNQUOTED_BLOCKLIST.has(rawUnquotedMatch[1])
-          ) {
-            unquotedMatch = rawUnquotedMatch;
+          if (nestedMenuIndent !== null && choiceIndent > nestedMenuIndent) {
+            continue;
           }
-          const quoteMatch =
-            doubleQuoteMatch || singleQuoteMatch || unquotedMatch;
-          if (quoteMatch) {
-            let choiceLabel = quoteMatch[1];
-            if (doubleQuoteMatch) {
-              choiceLabel = choiceLabel
-                .replace(/"+$/, "")
-                .replace(/\\"/g, '"')
-                .replace(/""/g, '"');
-            } else if (singleQuoteMatch) {
-              choiceLabel = choiceLabel
-                .replace(/'+$/, "")
-                .replace(/\\'/g, "'")
-                .replace(/''/g, "'");
-            }
+          nestedMenuIndent = null;
+          if (choiceTrimmed === "menu:") {
+            nestedMenuIndent = choiceIndent;
+            continue;
+          }
+
+          const choice = matchMenuChoice(choiceLine);
+          if (choice) {
+            const choiceLabel = choice.label;
             let target: string | null = null;
             const statEffects: Record<string, number> = {};
             const flags: string[] = [];
@@ -976,6 +974,7 @@ export function parseRPYFileWithLabels(
               lineNumber: j + 1,
               effects: statEffects,
               conditionFlags: flags,
+              condition: choice.condition,
             });
           }
         }

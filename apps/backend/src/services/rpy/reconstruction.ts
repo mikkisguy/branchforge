@@ -6,6 +6,7 @@ import {
   type DialogueAlignEntry,
   type DialogueAlignOp,
 } from "./dialogue-align.js";
+import { planMenuEdits } from "./menu-edits.js";
 import { parseLabelBoundaries } from "./label-management.js";
 import type { LabelBlock } from "./types.js";
 import { trackBlocks } from "./helpers.js";
@@ -213,8 +214,7 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
   const encounteredLabels = new Set<string>();
   const menuStack: number[] = [];
   const openMenuKeywordIndent = new Map<string, number>();
-  const menuBlockIndices = new Map<string, number>();
-  const menuChoiceIndices = new Map<string, number>();
+  const menuEdits = planMenuEdits(originalContent, lines, updatedMenuChoices);
 
   const labelEndKeywords = new Set(["return", "jump", "call"]);
   const isLabelEndKeyword = (trimmed: string): boolean => {
@@ -301,18 +301,8 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
     // Track menu block nesting: push on menu:, pop on dedent.
     // Inserts that follow a menu title in the flat dialogue list must not be
     // emitted inside the menu — flush them when the menu block ends.
-    if (trimmed === "menu:") {
-      const menuIndent = line.search(/\S/);
-      menuStack.push(menuIndent);
-      if (currentLabel) {
-        openMenuKeywordIndent.set(currentLabel, menuIndent);
-        const blockIdx = menuBlockIndices.get(currentLabel) ?? 0;
-        menuBlockIndices.set(currentLabel, blockIdx + 1);
-        menuChoiceIndices.set(currentLabel, 0);
-      }
-    } else if (menuStack.length > 0 && trimmed) {
+    if (menuStack.length > 0 && trimmed) {
       const lineIndent = line.search(/\S/);
-      const wasInMenu = menuStack.length > 0;
       let poppedMenuIndent: number | null = null;
       while (
         menuStack.length > 0 &&
@@ -322,7 +312,6 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
         menuStack.pop();
       }
       if (
-        wasInMenu &&
         menuStack.length === 0 &&
         currentLabel &&
         alignStates.has(currentLabel) &&
@@ -335,42 +324,18 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
       }
     }
 
-    // Replace menu choice text inside menu blocks.
-    if (
-      menuStack.length > 0 &&
-      currentLabel &&
-      updatedMenuChoices?.has(currentLabel)
-    ) {
-      const choiceMatch = trimmed.match(
-        /^(?:"(.+?)"|'(.+?)'|(?!(?:if|elif|else|pass|jump|call|return|python|while|for|default|define|label|menu|init)\s*:)([a-zA-Z_][a-zA-Z0-9_ ]*?))(?:\s+(if\s+.+))?:(?:\s*)?$/
-      );
-      if (choiceMatch) {
-        const labelBlocksChoices = updatedMenuChoices.get(currentLabel)!;
-        const blockIdx = (menuBlockIndices.get(currentLabel) ?? 1) - 1;
-        const choiceIdx = menuChoiceIndices.get(currentLabel) ?? 0;
-
-        if (
-          blockIdx < labelBlocksChoices.length &&
-          choiceIdx < labelBlocksChoices[blockIdx].length
-        ) {
-          const newChoiceText = labelBlocksChoices[blockIdx][choiceIdx].label;
-          menuChoiceIndices.set(currentLabel, choiceIdx + 1);
-
-          const indent = line.match(/^(\s*)/)?.[1] || "";
-          const conditionPart = choiceMatch[4];
-          // Always double-quote and preserve source escapes.
-          if (conditionPart) {
-            result.push(
-              `${indent}"${escapeRenpyDialogueText(newChoiceText)}" ${conditionPart}:`
-            );
-          } else {
-            result.push(
-              `${indent}"${escapeRenpyDialogueText(newChoiceText)}":`
-            );
-          }
-          continue;
-        }
+    if (trimmed === "menu:") {
+      const menuIndent = line.search(/\S/);
+      if (currentLabel && menuStack.length === 0) {
+        openMenuKeywordIndent.set(currentLabel, menuIndent);
       }
+      menuStack.push(menuIndent);
+    }
+
+    const editedChoice = menuEdits.get(lineIndex);
+    if (editedChoice !== undefined) {
+      result.push(editedChoice);
+      continue;
     }
 
     const { isDialogue } = isDialogueOrNarrationLine(trimmed);

@@ -14,6 +14,7 @@ import {
   users,
   projects,
   labels,
+  labelLines,
   projectFiles,
 } from "../../db/schema/index.js";
 import type {
@@ -32,6 +33,7 @@ import { testEmail, testUuid } from "../../utils/test-ids.js";
 import { calculateContentHash } from "../../lib/hash.js";
 import {
   ValidationError,
+  ConflictError,
   NotFoundError,
   ForbiddenError,
 } from "../../middleware/error-handler.middleware.js";
@@ -514,6 +516,91 @@ describe("LabelsService - File Scoped (Integration)", () => {
     });
 
     describe("RPY content updates", () => {
+      it("leaves legacy menus alone on prose saves and rolls back an unsafe choice edit", async () => {
+        const source = [
+          "label first:",
+          '    "Before"',
+          "label second:",
+          "    menu:",
+          "# The old importer missed this menu",
+          '        "A":',
+          "            jump first",
+          "    menu:",
+          '        "B":',
+          "            jump second",
+        ].join("\n");
+        const fileId = testUuid("13000005", 1);
+        const filePath = "labels/legacy.rpy";
+        await db.insert(projectFiles).values({
+          id: fileId,
+          projectId: testProject.id!,
+          filePath,
+          fileType: "STORY",
+          content: source,
+          source: "ZIP",
+          contentHash: calculateContentHash(source),
+        });
+        await syncLabelsFromFile(
+          testProject.id!,
+          { filePath, fileType: "STORY" },
+          source,
+          fileId
+        );
+        const fileLabels = await db
+          .select()
+          .from(labels)
+          .where(eq(labels.projectFileId, fileId));
+        const first = fileLabels.find((label) => label.labelName === "first")!;
+        const second = fileLabels.find(
+          (label) => label.labelName === "second"
+        )!;
+        const [a, b] = await db
+          .select()
+          .from(labelLines)
+          .where(
+            and(
+              eq(labelLines.labelId, second.id),
+              eq(labelLines.contentType, "MENU")
+            )
+          )
+          .orderBy(labelLines.sequence);
+        // Recreate the legacy layout in which only the second MENU row exists.
+        await db.delete(labelLines).where(eq(labelLines.id, a.id));
+        const readSource = async () =>
+          (
+            await db
+              .select()
+              .from(projectFiles)
+              .where(eq(projectFiles.id, fileId))
+          )[0].content;
+        await updateLabelDialogue({
+          userId: testUserId,
+          labelId: first.id,
+          dialogue: [{ speakerId: null, text: "After" }],
+        });
+        const afterProse = source.replace("Before", "After");
+        expect(await readSource()).toBe(afterProse);
+        await expect(
+          updateLabelDialogue({
+            userId: testUserId,
+            labelId: second.id,
+            dialogue: [],
+            menuBlocks: [
+              {
+                lineId: b.id,
+                menuOptions: [{ ...b.menuOptions![0], label: "Edited B" }],
+              },
+            ],
+          })
+        ).rejects.toThrow(ConflictError);
+        expect(await readSource()).toBe(afterProse);
+        const [saved] = await db
+          .select()
+          .from(labelLines)
+          .where(eq(labelLines.id, b.id));
+        expect(saved.menuOptions).toEqual(b.menuOptions);
+      });
+
       it("preserves fallthrough after creating, populating, and exporting a label", async () => {
         const initialContent = `label first:
     "Before"

@@ -76,6 +76,7 @@ export function convertToBranchForgeFormatFromLabels(
           label: o.label,
           targetLabelId: o.target || "",
           targetLabelName: o.target || "",
+          condition: o.condition,
           conditionFlags:
             o.conditionFlags && o.conditionFlags.length > 0
               ? o.conditionFlags
