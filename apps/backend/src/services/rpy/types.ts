@@ -153,6 +153,8 @@ export interface BlockTrackingResult {
 /** A single menu option carried through RPY reconstruction */
 export interface MenuOptionForReconstruction {
   label: string;
+  /** Persisted text before a Write Mode edit, checked against the source. */
+  previousLabel?: string;
   targetLabelId?: string;
   targetLabelName?: string;
   conditionFlags?: string[];

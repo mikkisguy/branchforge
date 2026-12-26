@@ -24,6 +24,7 @@ import {
 } from "../../middleware/error-handler.middleware.js";
 import type { UpdateLabelDialogueInput } from "../../lib/validation.js";
 import { requireProjectOwnership } from "../authz.service.js";
+import { collectMenuUpdates } from "../rpy/menu-edits.js";
 import { planDialogueLineUpdates } from "../rpy/plan-dialogue-updates.js";
 import { reconstructFileForLabel } from "./reconstruct.js";
 
@@ -136,6 +137,7 @@ export async function updateLabelDialogue(params: {
     // 5. Re-read the label under lock to get current version/contentHash
     const [lockedLabel] = await tx
       .select({
+        labelName: labels.labelName,
         version: labels.version,
         contentHash: labels.contentHash,
         projectFileId: labels.projectFileId,
@@ -228,6 +230,12 @@ export async function updateLabelDialogue(params: {
       .from(labelLines)
       .where(and(eq(labelLines.labelId, labelId), isNull(labelLines.deletedAt)))
       .orderBy(asc(labelLines.sequence));
+
+    const menuUpdates = collectMenuUpdates(
+      lockedLabel.labelName,
+      existingLines,
+      menuBlocks
+    );
 
     // 9. Align prose against the incoming list so mid-list inserts/deletes keep
     //    VISUAL/MENU rows interleaved correctly (not appended at max sequence).
@@ -363,7 +371,11 @@ export async function updateLabelDialogue(params: {
       .where(eq(labels.id, labelId));
 
     // 17. Reconstruct file and update project file
-    const newContent = await reconstructFileForLabel(lockedProjectFile.id, tx);
+    const newContent = await reconstructFileForLabel(
+      lockedProjectFile.id,
+      tx,
+      menuUpdates
+    );
     const newContentHash = calculateContentHash(newContent);
     const fileUpdatedAt = new Date();
 

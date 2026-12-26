@@ -6,6 +6,7 @@ import {
   type DialogueAlignEntry,
   type DialogueAlignOp,
 } from "./dialogue-align.js";
+import { planMenuEdits } from "./menu-edits.js";
 import { parseLabelBoundaries } from "./label-management.js";
 import type { LabelBlock } from "./types.js";
 import { trackBlocks } from "./helpers.js";
@@ -172,14 +173,48 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
     });
   }
 
+  // Classify whole label bodies, ignoring comments and blank lines. Only a sole
+  // bare pass is replaceable; a dialogue-only body needs a pass if it is emptied.
+  const placeholderLines = new Set<number>();
+  const emptiedLabelLines = new Set<number>();
+  for (const block of labelBlocks) {
+    const updated = updatedDialogue.get(block.name);
+    if (!updated || skipLines.has(block.startLine)) continue;
+
+    const statements: number[] = [];
+    for (let i = block.startLine + 1; i <= block.endLine; i++) {
+      const trimmed = lines[i].trim();
+      if (trimmed && !trimmed.startsWith("#")) statements.push(i);
+    }
+
+    if (
+      updated.length === 0 &&
+      statements.length > 0 &&
+      statements.every(
+        (i) =>
+          !skipLines.has(i) &&
+          isDialogueOrNarrationLine(lines[i].trim()).isDialogue
+      )
+    ) {
+      emptiedLabelLines.add(statements[0]);
+    } else if (
+      updated.length > 0 &&
+      !originalByLabel.get(block.name)?.length &&
+      statements.length === 1 &&
+      lines[statements[0]].trim() === "pass" &&
+      !skipLines.has(statements[0])
+    ) {
+      placeholderLines.add(statements[0]);
+    }
+  }
+
   let currentLabel: string | null = null;
   const labelIndentation = new Map<string, string>();
   let lastDialogueIndent = "    ";
   const encounteredLabels = new Set<string>();
   const menuStack: number[] = [];
   const openMenuKeywordIndent = new Map<string, number>();
-  const menuBlockIndices = new Map<string, number>();
-  const menuChoiceIndices = new Map<string, number>();
+  const menuEdits = planMenuEdits(originalContent, lines, updatedMenuChoices);
 
   const labelEndKeywords = new Set(["return", "jump", "call"]);
   const isLabelEndKeyword = (trimmed: string): boolean => {
@@ -224,7 +259,7 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
 
     // Exit the current label body when we leave its parsed range (e.g. top-level
     // screen / init / sibling block at label indent or above).
-    if (currentLabel && trimmed) {
+    if (currentLabel && trimmed && !trimmed.startsWith("#")) {
       const endLine = labelEndByName.get(currentLabel);
       const labelIndent = labelIndentByName.get(currentLabel) ?? 0;
       const lineIndent = line.search(/\S/);
@@ -246,21 +281,28 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
       continue;
     }
 
+    // Comments never change indentation-based block or menu membership.
+    if (trimmed.startsWith("#")) {
+      result.push(line);
+      continue;
+    }
+
+    if (currentLabel && placeholderLines.has(lineIndex)) {
+      const indent = line.match(/^(\s*)/)?.[1] || "";
+      // A shared alignment cursor may already be consumed by an earlier block.
+      // Keep the suite valid unless dialogue was actually emitted here.
+      if (
+        flushRemainingInserts(alignStates.get(currentLabel)!, result, indent)
+      ) {
+        continue;
+      }
+    }
+
     // Track menu block nesting: push on menu:, pop on dedent.
     // Inserts that follow a menu title in the flat dialogue list must not be
     // emitted inside the menu — flush them when the menu block ends.
-    if (trimmed === "menu:") {
-      const menuIndent = line.search(/\S/);
-      menuStack.push(menuIndent);
-      if (currentLabel) {
-        openMenuKeywordIndent.set(currentLabel, menuIndent);
-        const blockIdx = menuBlockIndices.get(currentLabel) ?? 0;
-        menuBlockIndices.set(currentLabel, blockIdx + 1);
-        menuChoiceIndices.set(currentLabel, 0);
-      }
-    } else if (menuStack.length > 0 && trimmed) {
+    if (menuStack.length > 0 && trimmed) {
       const lineIndent = line.search(/\S/);
-      const wasInMenu = menuStack.length > 0;
       let poppedMenuIndent: number | null = null;
       while (
         menuStack.length > 0 &&
@@ -270,7 +312,6 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
         menuStack.pop();
       }
       if (
-        wasInMenu &&
         menuStack.length === 0 &&
         currentLabel &&
         alignStates.has(currentLabel) &&
@@ -283,42 +324,18 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
       }
     }
 
-    // Replace menu choice text inside menu blocks.
-    if (
-      menuStack.length > 0 &&
-      currentLabel &&
-      updatedMenuChoices?.has(currentLabel)
-    ) {
-      const choiceMatch = trimmed.match(
-        /^(?:"(.+?)"|'(.+?)'|(?!(?:if|elif|else|pass|jump|call|return|python|while|for|default|define|label|menu|init)\s*:)([a-zA-Z_][a-zA-Z0-9_ ]*?))(?:\s+(if\s+.+))?:(?:\s*)?$/
-      );
-      if (choiceMatch) {
-        const labelBlocksChoices = updatedMenuChoices.get(currentLabel)!;
-        const blockIdx = (menuBlockIndices.get(currentLabel) ?? 1) - 1;
-        const choiceIdx = menuChoiceIndices.get(currentLabel) ?? 0;
-
-        if (
-          blockIdx < labelBlocksChoices.length &&
-          choiceIdx < labelBlocksChoices[blockIdx].length
-        ) {
-          const newChoiceText = labelBlocksChoices[blockIdx][choiceIdx].label;
-          menuChoiceIndices.set(currentLabel, choiceIdx + 1);
-
-          const indent = line.match(/^(\s*)/)?.[1] || "";
-          const conditionPart = choiceMatch[4];
-          // Always double-quote and preserve source escapes.
-          if (conditionPart) {
-            result.push(
-              `${indent}"${escapeRenpyDialogueText(newChoiceText)}" ${conditionPart}:`
-            );
-          } else {
-            result.push(
-              `${indent}"${escapeRenpyDialogueText(newChoiceText)}":`
-            );
-          }
-          continue;
-        }
+    if (trimmed === "menu:") {
+      const menuIndent = line.search(/\S/);
+      if (currentLabel && menuStack.length === 0) {
+        openMenuKeywordIndent.set(currentLabel, menuIndent);
       }
+      menuStack.push(menuIndent);
+    }
+
+    const editedChoice = menuEdits.get(lineIndex);
+    if (editedChoice !== undefined) {
+      result.push(editedChoice);
+      continue;
     }
 
     const { isDialogue } = isDialogueOrNarrationLine(trimmed);
@@ -331,6 +348,10 @@ export function reconstructRPYFile(options: ReconstructedFileOptions): string {
         if (!labelIndentation.has(currentLabel)) {
           labelIndentation.set(currentLabel, indent);
         }
+      }
+
+      if (emptiedLabelLines.has(lineIndex)) {
+        result.push(`${indent}pass`);
       }
 
       // Do not flush inserts inside a menu — the menu title is a dialogue
